@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SyncJam</string>
+    <string name="home_subtitle">In-app YouTube Music streaming and shared queue over 5G — other apps stay private.</string>
+    <string name="host_serverless_btn">Host a Jam</string>
+    <string name="join_serverless_btn">Join a Friend</string>
+    <string name="server_mode_btn">Server Mode</string>
+    <string name="relay_btn">5G Relay (TURN)</string>
+    <string name="relay_hint">Strict 5G carrier NAT fix: put one phone on Wi-Fi/Hotspot, OR enter the same free TURN server (e.g. Metered) on both phones.</string>
+    <string name="save_relay_btn">Save Relay Settings</string>
+
+    <string name="host_panel_title">Hosting Jam</string>
+    <string name="host_step_1">1. Send your Invite on WhatsApp</string>
+    <string name="host_step_2">2. Paste your friend\'s Reply</string>
+    <string name="send_whatsapp_btn">Send on WhatsApp</string>
+    <string name="copy_code_btn">Copy</string>
+    <string name="paste_btn">Paste</string>
+    <string name="connect_friend_btn">Connect to Friend</string>
+    <string name="reply_applied_btn">Linking…</string>
+    <string name="battery_unrestricted_btn">Battery</string>
+    <string name="stop_stream_btn">End</string>
+
+    <string name="viewer_panel_title">Listening Jam</string>
+    <string name="viewer_step_1">1. Paste Host Invite from WhatsApp</string>
+    <string name="generate_reply_btn">Generate Reply Code</string>
+    <string name="viewer_step_2">2. Send your Reply on WhatsApp</string>
+    <string name="leave_stream_btn">Leave</string>
+    <string name="play_now_btn">Play Now</string>
+    <string name="add_queue_btn">+ Add to Queue</string>
+
+    <string name="setup_subtitle">Optional: Enter a SyncJam cloud or LAN server URL for Watch2Gether room sync</string>
+    <string name="server_url_hint">https://your-syncjam.onrender.com</string>
+    <string name="connect_btn">Connect to Server</string>
+    <string name="use_emulator_url">Use Emulator URL (10.0.2.2:3000)</string>
+    <string name="back_home_btn">Back to Home</string>
+    <string name="connection_error_title">Server Unreachable</string>
+    <string name="retry_btn">Retry Connection</string>
+    <string name="change_server_btn">Change Server URL</string>
+</resources>

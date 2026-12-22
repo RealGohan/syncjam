@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B0D12" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <title>SyncJam — Watch & Listen Together</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Lobby View -->
+    <main id="lobbyView" class="lobby-view">
+      <header class="brand-header">
+        <div class="brand-badge">
+          <img src="/icon.svg" alt="SyncJam" width="44" height="44" />
+        </div>
+        <div>
+          <h1>SyncJam</h1>
+          <p class="subtitle">Watch &amp; listen to YouTube together in real time</p>
+        </div>
+      </header>
+
+      <section class="card">
+        <label class="field-label" for="displayNameInput">Your Name</label>
+        <input
+          id="displayNameInput"
+          class="text-input"
+          type="text"
+          maxlength="32"
+          placeholder="e.g. Alex"
+          autocomplete="name"
+        />
+
+        <button id="createRoomBtn" class="btn btn-primary btn-full" type="button">
+          Create Jam Room
+        </button>
+      </section>
+
+      <section class="card">
+        <label class="field-label" for="roomCodeInput">Join Existing Room</label>
+        <div class="row-gap">
+          <input
+            id="roomCodeInput"
+            class="text-input code-input"
+            type="text"
+            maxlength="8"
+            placeholder="6-CHAR CODE"
+            autocapitalize="characters"
+            autocomplete="off"
+          />
+          <button id="joinRoomBtn" class="btn btn-secondary" type="button">
+            Join
+          </button>
+        </div>
+        <p id="lobbyError" class="error-text" hidden></p>
+      </section>
+
+      <section id="pendingShareBanner" class="card info-card" hidden>
+        <p class="info-title">Shared link ready</p>
+        <p id="pendingShareText" class="muted-small"></p>
+      </section>
+
+      <footer class="lobby-tip">
+        <p><strong>Tip:</strong> On Android, tap <em>Share &rarr; SyncJam</em> in YouTube or YouTube Music to drop any song straight into your room. On iPhone, use <em>Share &rarr; Add to Home Screen</em> for full-screen mode.</p>
+        <button id="lobbyServerSettingsBtn" class="btn btn-ghost small-btn" type="button" hidden>Change SyncJam Server URL</button>
+      </footer>
+    </main>
+
+    <!-- Room View -->
+    <main id="roomView" class="room-view" hidden>
+      <!-- Top App Bar -->
+      <header class="room-topbar">
+        <div class="room-meta">
+          <button id="copyCodeBtn" class="room-pill" type="button" title="Copy room code">
+            <span class="dot" id="connDot"></span>
+            <span id="roomCodeLabel">------</span>
+            <span class="pill-sub">Copy</span>
+          </button>
+          <span id="syncStatusBadge" class="sync-badge">Connecting…</span>
+        </div>
+        <div class="room-actions-top">
+          <button id="hostStreamBtn" class="icon-btn accent-ghost" type="button">Stream 1 Acct</button>
+          <button id="roomServerSettingsBtn" class="icon-btn" type="button" hidden>Server</button>
+          <button id="shareRoomBtn" class="icon-btn" type="button" aria-label="Share room">Share</button>
+          <button id="leaveRoomBtn" class="icon-btn danger-ghost" type="button" aria-label="Leave room">Leave</button>
+        </div>
+      </header>
+
+      <!-- Pinned Video Player -->
+      <section class="player-section">
+        <div class="player-frame-wrap">
+          <div id="ytPlayerMount"></div>
+          <div id="streamPlayerWrap" class="stream-player-wrap" hidden>
+            <video id="remoteStreamVideo" class="stream-video" autoplay playsinline></video>
+            <div id="hostLocalStreamCard" class="player-overlay" hidden>
+              <div class="overlay-inner">
+                <p class="overlay-title">Broadcasting Your Phone Stream</p>
+                <p class="overlay-sub">Open Chrome and play YouTube or YouTube Music. Your friend hears &amp; watches your stream live.</p>
+                <div class="row-gap wrap-gap" style="justify-content:center;margin-top:12px;">
+                  <button id="openChromeYtBtn" class="btn btn-primary small-btn" type="button">Open YT Music in Firefox</button>
+                  <button id="stopStreamOverlayBtn" class="btn btn-secondary small-btn" type="button">Stop Stream</button>
+                </div>
+              </div>
+            </div>
+            <div class="stream-badge-top">
+              <span class="live-pill">LIVE</span>
+              <span id="streamHostLabel">Host Stream</span>
+            </div>
+            <button id="streamUnmuteBtn" class="unmute-pill" type="button" hidden>
+              Tap to Enable Stream Audio
+            </button>
+          </div>
+          <div id="emptyPlayerOverlay" class="player-overlay">
+            <div class="overlay-inner">
+              <p class="overlay-title">Queue is empty</p>
+              <p class="overlay-sub">Paste any YouTube link below, or tap <strong>Stream 1 Acct</strong> to broadcast from one host.</p>
+            </div>
+          </div>
+          <button id="unmuteOverlayBtn" class="unmute-pill" type="button" hidden>
+            Tap to Unmute &amp; Sync Audio
+          </button>
+        </div>
+
+        <!-- Now Playing & Sync Bar -->
+        <div class="now-playing-bar">
+          <div class="now-playing-meta">
+            <div id="nowPlayingTitle" class="now-title">No track selected</div>
+            <div id="nowPlayingAuthor" class="now-author">Paste a YouTube link or search below</div>
+          </div>
+          <div class="transport-mini">
+            <button id="syncNowBtn" class="btn btn-chip" type="button" title="Re-sync playback to room">Sync</button>
+            <button id="nextTrackBtn" class="btn btn-chip" type="button" title="Skip to next queued video">Next</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Add Video Bar -->
+      <section class="add-bar">
+        <form id="addUrlForm" class="add-form">
+          <input
+            id="videoInput"
+            class="text-input compact-input"
+            type="text"
+            placeholder="Paste YouTube / YT Music link…"
+            autocomplete="off"
+          />
+          <button id="pasteBtn" class="btn btn-ghost" type="button">Paste</button>
+          <button id="addVideoBtn" class="btn btn-primary compact-btn" type="submit">Add</button>
+        </form>
+        <p id="roomNotice" class="notice-text" hidden></p>
+      </section>
+
+      <!-- Mobile Tabs -->
+      <nav class="tab-bar" role="tablist">
+        <button class="tab-btn active" data-tab="queue" type="button" role="tab">
+          Queue <span id="queueCount" class="count-badge">0</span>
+        </button>
+        <button class="tab-btn" data-tab="search" type="button" role="tab">
+          Search
+        </button>
+        <button class="tab-btn" data-tab="people" type="button" role="tab">
+          Room <span id="peopleCount" class="count-badge">1</span>
+        </button>
+      </nav>
+
+      <!-- Tab Panels -->
+      <section id="tabQueue" class="tab-panel active">
+        <ul id="queueList" class="queue-list"></ul>
+      </section>
+
+      <section id="tabSearch" class="tab-panel" hidden>
+        <form id="searchForm" class="row-gap search-row">
+          <input
+            id="searchQueryInput"
+            class="text-input compact-input"
+            type="search"
+            placeholder="Search YouTube videos or songs…"
+          />
+          <button class="btn btn-secondary compact-btn" type="submit">Find</button>
+        </form>
+        <div id="searchHint" class="card muted-card">
+          <p id="searchHintText">
+            Search YouTube directly when an optional free <code>YOUTUBE_API_KEY</code> is configured on the server, or open YouTube / YouTube Music and share any song link back here.
+          </p>
+          <div class="row-gap wrap-gap">
+            <a class="btn btn-ghost small-btn" href="https://music.youtube.com" target="_blank" rel="noopener noreferrer">Open YT Music</a>
+            <a class="btn btn-ghost small-btn" href="https://m.youtube.com" target="_blank" rel="noopener noreferrer">Open YouTube</a>
+          </div>
+        </div>
+        <ul id="searchResultsList" class="queue-list"></ul>
+      </section>
+
+      <section id="tabPeople" class="tab-panel" hidden>
+        <div class="card compact-card">
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Playback Permissions</div>
+              <div class="muted-small" id="controlModeDesc">Anyone in the room can queue &amp; control playback</div>
+            </div>
+            <button id="toggleControlModeBtn" class="btn btn-secondary small-btn" type="button" hidden>
+              Switch to Host Only
+            </button>
+          </div>
+        </div>
+
+        <div class="card compact-card">
+          <div class="setting-title">Listeners in Room</div>
+          <ul id="participantsList" class="participants-list"></ul>
+        </div>
+
+        <div class="card compact-card">
+          <div class="setting-title">Quick Chat</div>
+          <div id="chatFeed" class="chat-feed"></div>
+          <form id="chatForm" class="row-gap">
+            <input id="chatInput" class="text-input compact-input" type="text" maxlength="200" placeholder="Send a quick note…" />
+            <button class="btn btn-primary compact-btn" type="submit">Send</button>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="https://www.youtube.com/iframe_api" async></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

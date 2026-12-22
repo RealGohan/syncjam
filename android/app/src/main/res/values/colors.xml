@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_canvas">#0B0C10</color>
+    <color name="bg_ambient_top">#18111B</color>
+    <color name="bg_surface_1">#131620</color>
+    <color name="bg_surface_2">#1A1F2E</color>
+    <color name="bg_surface_input">#0E1118</color>
+
+    <color name="stroke_subtle">#232838</color>
+    <color name="stroke_elevated">#2D344A</color>
+
+    <color name="text_primary">#F4F4F6</color>
+    <color name="text_secondary">#A1A7B8</color>
+    <color name="text_muted">#6B7280</color>
+
+    <color name="accent_coral">#FF4D6D</color>
+    <color name="accent_coral_soft">#22151D</color>
+    <color name="accent_coral_stroke">#5E2738</color>
+
+    <color name="accent_emerald">#22C55E</color>
+    <color name="accent_whatsapp_bg">#163D2A</color>
+    <color name="accent_whatsapp_stroke">#276B49</color>
+    <color name="accent_whatsapp_text">#DCFCE7</color>
+
+    <color name="accent_amber">#F59E0B</color>
+    <color name="accent_amber_bg">#1D160D</color>
+    <color name="accent_amber_stroke">#4F3A16</color>
+
+    <color name="accent_danger_bg">#241418</color>
+    <color name="accent_danger_stroke">#4B212A</color>
+    <color name="accent_danger_text">#FCA5A5</color>
+</resources>
