@@ -800,7 +800,7 @@ class HostStreamService : Service() {
                 16,
                 16,
                 resources.displayMetrics.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                0,
                 reader.surface,
                 null,
                 handler
@@ -1966,7 +1966,7 @@ class HostStreamService : Service() {
             addAction(Intent.ACTION_SCREEN_ON)
         }
         runCatching {
-            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
             screenStateReceiver = receiver
         }
     }

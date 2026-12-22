@@ -28,8 +28,8 @@ android {
         applicationId = "com.syncjam.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 22
-        versionName = "1.5.9"
+        versionCode = 23
+        versionName = "1.6.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

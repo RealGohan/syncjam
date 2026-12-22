@@ -22,6 +22,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -192,6 +193,20 @@ class MainActivity : AppCompatActivity() {
     private var lastHostNotice: String? = null
     private var lastViewerNotice: String? = null
 
+    private lateinit var hostBlackoutBtn: Button
+    private lateinit var viewerBlackoutBtn: Button
+    private lateinit var oledBlackoutOverlay: FrameLayout
+    private lateinit var oledHintContainer: LinearLayout
+    private lateinit var oledTrackText: TextView
+    private var isOledBlackout = false
+    private var savedWindowBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    private var lastBlackoutTapMs = 0L
+    private val fadeOledHintRunnable = Runnable {
+        if (isOledBlackout && ::oledHintContainer.isInitialized) {
+            oledHintContainer.animate().alpha(0.05f).setDuration(600L).start()
+        }
+    }
+
     private class SeekUiHolder(
         val seekBar: SeekBar,
         val currentText: TextView,
@@ -344,6 +359,9 @@ class MainActivity : AppCompatActivity() {
             ensureHostPlayerView()?.let { SyncJamGeckoEngine.attachView(it) }
         }
         ensureSeekTickerRunning()
+        if (isOledBlackout) {
+            applyOledWindowState(true)
+        }
     }
 
     override fun onPause() {
@@ -415,6 +433,7 @@ class MainActivity : AppCompatActivity() {
 
         hostHeaderDot = findViewById(R.id.hostHeaderDot)
         hostHeaderBadgeText = findViewById(R.id.hostHeaderBadgeText)
+        hostBlackoutBtn = findViewById(R.id.hostBlackoutBtn)
         hostStatusText = findViewById(R.id.hostStatusText)
         hostErrorText = findViewById(R.id.hostErrorText)
         hostPermissionsCard = findViewById(R.id.hostPermissionsCard)
@@ -471,6 +490,7 @@ class MainActivity : AppCompatActivity() {
         viewerHandshakeCollapsedBar = findViewById(R.id.viewerHandshakeCollapsedBar)
         viewerToggleHandshakeBtn = findViewById(R.id.viewerToggleHandshakeBtn)
         viewerHandshakeCard = findViewById(R.id.viewerHandshakeCard)
+        viewerBlackoutBtn = findViewById(R.id.viewerBlackoutBtn)
         viewerMuteBtn = findViewById(R.id.viewerMuteBtn)
         viewerQualityBtn = findViewById(R.id.viewerQualityBtn)
         viewerNowPlayingTitle = findViewById(R.id.viewerNowPlayingTitle)
@@ -515,6 +535,9 @@ class MainActivity : AppCompatActivity() {
         viewerAnswerPreview = findViewById(R.id.viewerAnswerPreview)
         viewerSendWhatsappBtn = findViewById(R.id.viewerSendWhatsappBtn)
         viewerCopyAnswerBtn = findViewById(R.id.viewerCopyAnswerBtn)
+        oledBlackoutOverlay = findViewById(R.id.oledBlackoutOverlay)
+        oledHintContainer = findViewById(R.id.oledHintContainer)
+        oledTrackText = findViewById(R.id.oledTrackText)
     }
 
     private fun updatePermissionButtonStates() {
@@ -693,6 +716,9 @@ class MainActivity : AppCompatActivity() {
             lastHostNotice = state.notice
             Toast.makeText(this, state.notice, Toast.LENGTH_SHORT).show()
         }
+        if (isOledBlackout) {
+            refreshOledTrackLabel()
+        }
     }
 
     private fun renderViewerState(state: ViewerStreamBus.UiState) {
@@ -791,6 +817,9 @@ class MainActivity : AppCompatActivity() {
         if (!state.notice.isNullOrBlank() && state.notice != lastViewerNotice) {
             lastViewerNotice = state.notice
             Toast.makeText(this, state.notice, Toast.LENGTH_SHORT).show()
+        }
+        if (isOledBlackout) {
+            refreshOledTrackLabel()
         }
     }
 
@@ -1338,6 +1367,9 @@ class MainActivity : AppCompatActivity() {
         holder.lastInfo = effective
         renderSeekProgress(holder)
         ensureSeekTickerRunning()
+        if (isOledBlackout) {
+            applyOledWindowState(true)
+        }
     }
 
     private fun renderSeekProgress(holder: SeekUiHolder) {
@@ -1404,6 +1436,9 @@ class MainActivity : AppCompatActivity() {
         errorPanel.visibility = if (panel == Panel.ERROR) View.VISIBLE else View.GONE
         webView.visibility = if (panel == Panel.WEBVIEW) View.VISIBLE else View.GONE
         ensureSeekTickerRunning()
+        if (isOledBlackout) {
+            applyOledWindowState(true)
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -1619,6 +1654,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         findViewById<Button>(R.id.hostStopBtn).setOnClickListener {
+            exitOledBlackout()
             hostHandshakeExpandedManually = false
             startService(
                 Intent(this, HostStreamService::class.java).apply {
@@ -1627,6 +1663,9 @@ class MainActivity : AppCompatActivity() {
             )
             showPanel(Panel.HOME)
         }
+        hostBlackoutBtn.setOnClickListener { enterOledBlackout() }
+        viewerBlackoutBtn.setOnClickListener { enterOledBlackout() }
+        setupOledOverlayTouch()
 
         // Serverless Viewer Controls
         viewerBatteryBtn.setOnClickListener {
@@ -1686,6 +1725,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         findViewById<Button>(R.id.viewerStopBtn).setOnClickListener {
+            exitOledBlackout()
             viewerHandshakeExpandedManually = false
             startService(
                 Intent(this, ServerlessViewerService::class.java).apply {
@@ -1732,6 +1772,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
+                    isOledBlackout -> exitOledBlackout()
                     customFullscreenView != null -> exitFullscreenVideo()
                     activePanel == Panel.YT_ACCOUNT -> {
                         if (YtAccountBus.currentState.canGoBackInPage) {
@@ -1887,6 +1928,88 @@ class MainActivity : AppCompatActivity() {
             AudioQualityTier.HIGH -> "#E2E8F0"
         }
         btn.setTextColor(Color.parseColor(textColor))
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupOledOverlayTouch() {
+        oledBlackoutOverlay.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_UP) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastBlackoutTapMs <= 380L) {
+                    lastBlackoutTapMs = 0L
+                    exitOledBlackout()
+                } else {
+                    lastBlackoutTapMs = now
+                    revealOledHintTemporarily()
+                }
+            }
+            true
+        }
+    }
+
+    private fun enterOledBlackout() {
+        if (isOledBlackout) return
+        savedWindowBrightness = window.attributes.screenBrightness
+        isOledBlackout = true
+        lastBlackoutTapMs = 0L
+        refreshOledTrackLabel()
+        oledBlackoutOverlay.visibility = View.VISIBLE
+        oledHintContainer.alpha = 0.72f
+        applyOledWindowState(true)
+        uiHandler.removeCallbacks(fadeOledHintRunnable)
+        uiHandler.postDelayed(fadeOledHintRunnable, 2500L)
+    }
+
+    private fun exitOledBlackout() {
+        if (!isOledBlackout) return
+        isOledBlackout = false
+        lastBlackoutTapMs = 0L
+        uiHandler.removeCallbacks(fadeOledHintRunnable)
+        oledHintContainer.animate().cancel()
+        oledBlackoutOverlay.visibility = View.GONE
+        applyOledWindowState(false)
+    }
+
+    private fun revealOledHintTemporarily() {
+        uiHandler.removeCallbacks(fadeOledHintRunnable)
+        oledHintContainer.animate().cancel()
+        oledHintContainer.animate().alpha(0.65f).setDuration(150L).start()
+        uiHandler.postDelayed(fadeOledHintRunnable, 2200L)
+    }
+
+    private fun refreshOledTrackLabel() {
+        if (!::oledTrackText.isInitialized) return
+        val hostTitle = HostStreamBus.currentState.nowPlaying.title.ifBlank {
+            HostStreamBus.currentState.activeQueueItem?.label.orEmpty()
+        }
+        val viewerTitle = ViewerStreamBus.currentState.nowPlaying.title.ifBlank {
+            ViewerStreamBus.currentState.activeQueueItem?.label.orEmpty()
+        }
+        val title = when (activePanel) {
+            Panel.SERVERLESS_HOST -> hostTitle
+            Panel.SERVERLESS_VIEWER -> viewerTitle
+            else -> hostTitle.ifBlank { viewerTitle }
+        }
+        oledTrackText.text = if (title.isNotBlank()) "♪ $title" else "SyncJam OLED Blackout"
+    }
+
+    private fun applyOledWindowState(blackout: Boolean) {
+        runCatching {
+            val lp = window.attributes
+            lp.screenBrightness = if (blackout) 0.004f else savedWindowBrightness
+            window.attributes = lp
+            WindowCompat.setDecorFitsSystemWindows(window, !blackout)
+            window.statusBarColor = if (blackout) Color.BLACK else Color.parseColor("#0B0C10")
+            window.navigationBarColor = if (blackout) Color.BLACK else Color.parseColor("#0B0C10")
+            val controller = WindowInsetsControllerCompat(window, rootContainer)
+            if (blackout) {
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
     }
 
     private fun showAudioQualityDialog(isHost: Boolean) {

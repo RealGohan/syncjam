@@ -14,7 +14,7 @@ Listen to YouTube Music together across Android phones with **zero central serve
 - **Built-In GeckoView (Firefox) Player + Optional uBlock Origin:** Embeds Mozilla GeckoView (`arm64-v8a`) with the official **uBlock Origin (`1.78.0`)** extension (toggleable on/off if you have YouTube Premium) and background-play visibility spoofing so queued YouTube Music songs keep playing ad-free even when your screen is off.
 - **Native YouTube Music Account & Shared Playlists (`v1.5.2`):** Optionally sign into Google once from Home (or Host Jam): SyncJam saves your session cleanly, auto-closes the sign-in sheet, and fetches your playlists natively via Kotlin `OkHttpClient` (no browser UI exposed). Connected **Friends** also see the Host's synced playlist chips and can pick tracks, **Play All**, or **+ Queue All** right from their phone.
 - **Shared Queue, Low-Bandwidth Opus Audio & Real-Time SeekBar Sync:** Both Host and connected Friends can:
-  - Switch live audio bandwidth (**Low 4G** `~24 kbps Opus`, **Balanced** `~40 kbps Opus Stereo`, **High** `~64 kbps Opus Stereo`, or **Auto** `24–64 kbps Opus`) directly from the **Audio** chip inside **Now Playing** — manual selections lock immediately and persist across jams.
+  - Switch live audio bandwidth (**Low 4G** `~48 kbps Opus`, **Balanced** `~80 kbps Opus Stereo`, **High** `~128 kbps Opus Stereo`, or **Auto** `48–128 kbps Opus`) directly from the **Audio** chip inside **Now Playing** — manual selections lock immediately and persist across jams.
   - Search songs by name or paste YouTube / YouTube Music links (**Play Now** or **+ Add to Queue**) without any YouTube API key.
   - Pick songs directly from synced **Host Playlists** and queue or play tracks immediately.
   - Control **Play / Pause**, **Previous / Next**, scrub the live **SeekBar** in real time, or jump **`-10s` / `+10s`** together.
@@ -52,13 +52,15 @@ Install the same `SyncJam` APK (`arm64-v8a`, Android 8.0+ / Hosting requires And
 
 ---
 
-## Recent Changes (`v1.5.9`)
+## Recent Changes (`v1.6.0`)
 
-- **Eliminated Mid-Song Micro-Pauses & Rebuffering Stalls (`HostStreamService.kt`, `ServerlessViewerService.kt`, `OpusDataChannelCodec.kt`, `WebRtcIceHelper.kt`, `ImaAdpcmCodec.kt`):**
-  - **Fixed multi-frame Opus sequence collision bug:** Fixed a bug where dequeuing `> 1` encoded `MediaCodec` frame in one loop iteration reused the same sequence number (`seq = packetSeq`), overwriting packets in the Viewer's reorder buffer and creating phantom missing frames every few seconds.
-  - **Eliminated SCTP head-of-line stalling:** Switched serverless `"audio-pcm"` DataChannel to `ordered = false` (`maxRetransmitTimeMs = 140`) with `opus_config` redundancy over `"control"`, letting neighboring packets arrive immediately while lost packets retransmit out-of-order.
-  - **Decoupled `AudioTrack` lead from jitter cushion (`AudioTrack.getPlaybackHeadPosition`):** Regulated `AudioTrack` fill around `~120 ms` so `~80–130 ms` of ready audio stays continuously inside the Viewer's reorder buffer (`~200–250 ms` total shock absorber), stopped resetting playback after transient `< 1.2s` hiccups, bounded `missingWaitMs` against live `AudioTrack` headroom, and tuned Host `-68 dBFS` (`600 ms`) silence gating + `320 ms` capture buffering so quiet passages never choke.
-  - **Deterministic `MediaCodec` draining:** Increased encoder/decoder `dequeueOutputBuffer` wait windows (`10 ms` / `12 ms`) and drained pending outputs before input retries so frames never stutter across adjacent cycles.
+- **Bluetooth Headphone (TWS / Boult AirBass) Quality Fix & OLED Blackout Mode (`ImaAdpcmCodec.kt`, `ServerlessViewerService.kt`, `WebRtcIceHelper.kt`, `HostStreamService.kt`, `MainActivity.kt`, `activity_main.xml`):**
+  - **Eliminated Bluetooth A2DP headphone quality drop:** Replaced `AudioTrack.getPlaybackHeadPosition()` pacing (which misread Bluetooth A2DP HAL hardware buffering latency and triggered choppy pacing + spurious packet losses) with wall-clock + queue-depth pacing cleanly tuned for `280 ms` `AudioTrack` capacity (`PERFORMANCE_MODE_NONE`, `ALLOW_CAPTURE_BY_NONE`), raised stereo Opus tiers to transparent headphone bitrates (`48 / 80 / 128 kbps`), and configured `JavaAudioDeviceModule` with `AudioSource.DEFAULT` + `enableVolumeLogger = false`.
+  - **Fixed Screen-Off Stop + Added One-Tap "OLED Off" Pocket Blackout Overlay:** Removed `VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR` from `HostStreamService`'s local keep-alive `VirtualDisplay` (preventing Android 14+/OxygenOS keyguard mirror revocation from killing `MediaProjection`), marked `screenStateReceiver` `RECEIVER_EXPORTED`, and added a true pitch-black `#000000` **OLED Off** overlay button on Host & Friend headers (minimum brightness, immersive black system bars, anti-pocket-touch double-tap / Back unlock) so AMOLED screens stay virtually powered off without OS background process suspension.
+
+### Earlier in `v1.5.9` – `v1.5.2`
+
+- **Eliminated Mid-Song Micro-Pauses & Rebuffering Stalls (`v1.5.9`):** Fixed multi-frame Opus sequence collision (`seq` reuse in `HostStreamService.kt`), switched serverless `"audio-pcm"` DataChannel to unordered `140 ms` retransmit + `"opus_config"` over `"control"`, and tuned deterministic `MediaCodec` draining + `-68 dBFS` (`600 ms`) silence gating.
 
 ### Earlier in `v1.5.8` – `v1.5.2`
 

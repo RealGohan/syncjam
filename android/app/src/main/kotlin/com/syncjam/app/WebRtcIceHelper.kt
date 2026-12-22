@@ -2,6 +2,7 @@ package com.syncjam.app
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.MediaRecorder
 import org.json.JSONArray
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
@@ -49,6 +50,8 @@ object WebRtcIceHelper {
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build()
             JavaAudioDeviceModule.builder(appContext)
+                .setAudioSource(MediaRecorder.AudioSource.DEFAULT)
+                .setEnableVolumeLogger(false)
                 .setUseStereoOutput(true)
                 .setUseStereoInput(true)
                 .setUseHardwareAcousticEchoCanceler(false)

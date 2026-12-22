@@ -18,31 +18,31 @@ enum class AudioQualityTier(
     HIGH(
         id = "high",
         label = "High",
-        opusBitrateBps = 64_000,
+        opusBitrateBps = 128_000,
         sampleRate = 48000,
         channels = 2,
         captureReadsPerPacket = 1,
-        targetPrebufferMs = 200L,
+        targetPrebufferMs = 240L,
         missingWaitMs = 110L
     ),
     MEDIUM(
         id = "medium",
         label = "Balanced",
-        opusBitrateBps = 40_000,
+        opusBitrateBps = 80_000,
         sampleRate = 24000,
         channels = 2,
         captureReadsPerPacket = 2,
-        targetPrebufferMs = 220L,
+        targetPrebufferMs = 260L,
         missingWaitMs = 125L
     ),
     LOW(
         id = "low",
         label = "Low 4G",
-        opusBitrateBps = 24_000,
+        opusBitrateBps = 48_000,
         sampleRate = 16000,
         channels = 1,
         captureReadsPerPacket = 2,
-        targetPrebufferMs = 250L,
+        targetPrebufferMs = 290L,
         missingWaitMs = 145L
     );
 
@@ -63,10 +63,10 @@ enum class AudioQualityMode(
     val shortLabel: String,
     val menuLabel: String
 ) {
-    LOW("low", "Low 4G", "Low 4G — Weak Internet (~24 kbps Opus)"),
-    MEDIUM("medium", "Balanced", "Balanced — Standard 4G (~40 kbps Opus Stereo)"),
-    HIGH("high", "High", "High — Wi-Fi / 5G (~64 kbps Opus Stereo)"),
-    AUTO("auto", "Auto", "Auto — Adapts bitrate cleanly (24–64 kbps Opus)");
+    LOW("low", "Low 4G", "Low 4G — Weak Internet (~48 kbps Opus)"),
+    MEDIUM("medium", "Balanced", "Balanced — Standard 4G (~80 kbps Opus Stereo)"),
+    HIGH("high", "High", "High — Wi-Fi / 5G (~128 kbps Opus Stereo)"),
+    AUTO("auto", "Auto", "Auto — Adapts bitrate cleanly (48–128 kbps Opus)");
 
     companion object {
         private const val PREFS_NAME = "syncjam_prefs"

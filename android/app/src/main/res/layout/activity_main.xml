@@ -424,6 +424,19 @@
             </LinearLayout>
 
             <Button
+                android:id="@+id/hostBlackoutBtn"
+                style="@style/SyncJamButtonReset"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/bg_btn_secondary"
+                android:paddingHorizontal="12dp"
+                android:text="OLED Off"
+                android:textColor="@color/text_secondary"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <Button
                 android:id="@+id/hostStopBtn"
                 style="@style/SyncJamButtonReset"
                 android:layout_width="wrap_content"
@@ -1263,6 +1276,19 @@
                         android:textSize="11sp" />
                 </LinearLayout>
             </LinearLayout>
+
+            <Button
+                android:id="@+id/viewerBlackoutBtn"
+                style="@style/SyncJamButtonReset"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/bg_btn_secondary"
+                android:paddingHorizontal="11dp"
+                android:text="OLED"
+                android:textColor="@color/text_secondary"
+                android:textSize="11sp"
+                android:textStyle="bold" />
 
             <ImageButton
                 android:id="@+id/viewerMuteBtn"
@@ -2188,4 +2214,49 @@
                 android:textSize="13sp" />
         </LinearLayout>
     </LinearLayout>
+
+    <!-- Pitch-black OLED screen blackout overlay to keep display hardware alive with near-zero power -->
+    <FrameLayout
+        android:id="@+id/oledBlackoutOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:clickable="true"
+        android:elevation="48dp"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/oledHintContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:padding="28dp">
+
+            <TextView
+                android:id="@+id/oledTrackText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:gravity="center"
+                android:maxLines="2"
+                android:text="SyncJam OLED Blackout"
+                android:textColor="#52525B"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/oledUnlockHintText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center"
+                android:lineSpacingExtra="3dp"
+                android:text="OLED screen-off active • Playback stays alive\nDouble-tap anywhere or press Back to wake"
+                android:textColor="#3F3F46"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </FrameLayout>
 </FrameLayout>
