@@ -1151,7 +1151,7 @@ class MainActivity : AppCompatActivity() {
             else -> {
                 titleView.text = if (isHost) "Queue a Song Below" else "Connected Audio Stream"
                 subView.text = if (isHost) {
-                    "Add songs below or open YT Music Home inside SyncJam"
+                    "Add songs below or pick from your playlists"
                 } else {
                     "Add songs to Up Next below — only SyncJam music is streamed"
                 }

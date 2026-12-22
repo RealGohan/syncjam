@@ -10,31 +10,31 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import org.json.JSONObject
-import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
-import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
-import org.webrtc.RtpReceiver
-import org.webrtc.RtpTransceiver
 import org.webrtc.SessionDescription
 import org.webrtc.audio.AudioDeviceModule
-import org.webrtc.audio.JavaAudioDeviceModule
 import java.nio.ByteBuffer
+import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 object ViewerStreamBus {
     data class UiState(
@@ -217,11 +217,33 @@ object ViewerStreamBus {
 
 class ServerlessViewerService : Service() {
 
+    private sealed class QueuedAudioPacket(
+        val seq: Int,
+        val tier: AudioQualityTier,
+        val durationMs: Long
+    ) {
+        class OpusPacket(
+            seq: Int,
+            tier: AudioQualityTier,
+            val frameCount: Int,
+            val payload: ByteArray
+        ) : QueuedAudioPacket(seq, tier, (frameCount * 1000L / 48000L).coerceAtLeast(10L))
+
+        class AdpcmPacket(
+            seq: Int,
+            tier: AudioQualityTier,
+            val decoded: ImaAdpcmCodec.DecodedPcm
+        ) : QueuedAudioPacket(
+            seq,
+            tier,
+            (decoded.frameCount * 1000L / decoded.sampleRate.coerceAtLeast(8000)).coerceAtLeast(10L)
+        )
+    }
+
     private var peerConnectionFactory: PeerConnectionFactory? = null
     private var audioDeviceModule: AudioDeviceModule? = null
     private var peerConnection: PeerConnection? = null
-    @Volatile
-    private var remoteAudioTrack: AudioTrack? = null
+    private var audioDataChannel: DataChannel? = null
     private var controlChannel: DataChannel? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -229,16 +251,25 @@ class ServerlessViewerService : Service() {
     private val isMuted = AtomicBoolean(false)
     private val isDucked = AtomicBoolean(false)
     private val isRunning = AtomicBoolean(false)
-    private var prevPacketsLost = 0
-    private var warnedLegacyAdpcmHost = false
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val restartPlayoutRunnable = Runnable {
-        if (!isRunning.get()) return@Runnable
-        val pc = peerConnection ?: return@Runnable
-        runCatching { pc.setAudioPlayout(false) }
-        runCatching { pc.setAudioPlayout(true) }
-        applyViewerOutputState()
-    }
+
+    private val audioTrackLock = Any()
+    private var audioTrack: AudioTrack? = null
+    private var audioTrackSampleRate: Int = 0
+    private var audioTrackChannels: Int = 0
+
+    private val jitterLock = Object()
+    private val jitterBuffer = TreeMap<Int, QueuedAudioPacket>()
+    private var legacySeqFallback = 0
+    private var playoutThread: Thread? = null
+    @Volatile
+    private var pendingOpusConfig: OpusPacketFormat.ParsedConfig? = null
+    @Volatile
+    private var pendingOpusConfigVersion: Int = 0
+    private val sentOpusFallback = AtomicBoolean(false)
+    private val networkLossCount = AtomicInteger(0)
+    @Volatile
+    private var currentReceiveTier: AudioQualityTier = AudioQualityTier.HIGH
 
     override fun onCreate() {
         super.onCreate()
@@ -298,19 +329,10 @@ class ServerlessViewerService : Service() {
     private fun applyViewerOutputState() {
         val muted = isMuted.get()
         val duck = isDucked.get()
-        runCatching { audioDeviceModule?.setSpeakerMute(muted) }
-        runCatching {
-            remoteAudioTrack?.let { track ->
-                track.setEnabled(!muted)
-                track.setVolume(if (muted) 0.0 else if (duck) 0.25 else 1.0)
-            }
+        val volume = if (muted) 0.0f else if (duck) 0.25f else 1.0f
+        synchronized(audioTrackLock) {
+            runCatching { audioTrack?.setVolume(volume) }
         }
-    }
-
-    private fun schedulePlayoutRestart() {
-        if (!isRunning.get()) return
-        mainHandler.removeCallbacks(restartPlayoutRunnable)
-        mainHandler.postDelayed(restartPlayoutRunnable, 250L)
     }
 
     fun sendControlCommand(json: JSONObject) {
@@ -335,37 +357,24 @@ class ServerlessViewerService : Service() {
     ) {
         cleanupResources()
         isRunning.set(true)
-        prevPacketsLost = 0
-        warnedLegacyAdpcmHost = false
+        sentOpusFallback.set(false)
+        networkLossCount.set(0)
+        currentReceiveTier = AudioQualityTier.HIGH
+        pendingOpusConfig = null
+        pendingOpusConfigVersion = 0
+        synchronized(jitterLock) {
+            jitterBuffer.clear()
+            legacySeqFallback = 0
+        }
         acquireBackgroundLocks()
         requestMediaAudioFocus()
+        startPlayoutThread()
         scheduleHealthReport()
         ViewerStreamBus.activeService = this
 
-        val trackErrorCallback = object : JavaAudioDeviceModule.AudioTrackErrorCallback {
-            override fun onWebRtcAudioTrackInitError(errorMessage: String?) {
-                schedulePlayoutRestart()
-            }
-
-            override fun onWebRtcAudioTrackStartError(
-                errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode?,
-                errorMessage: String?
-            ) {
-                schedulePlayoutRestart()
-            }
-
-            override fun onWebRtcAudioTrackError(errorMessage: String?) {
-                schedulePlayoutRestart()
-            }
-        }
-        val (factory, adm) = WebRtcIceHelper.createMediaPeerConnectionFactory(
-            context = applicationContext,
-            audioTrackErrorCallback = trackErrorCallback,
-            disableMicAudioRecord = true
-        )
+        val (factory, adm) = WebRtcIceHelper.createMediaPeerConnectionFactory(applicationContext)
         peerConnectionFactory = factory
         audioDeviceModule = adm
-        adm?.setSpeakerMute(isMuted.get())
 
         ViewerStreamBus.update {
             ViewerStreamBus.UiState(
@@ -436,30 +445,21 @@ class ServerlessViewerService : Service() {
                 }
             }
 
-            override fun onTrack(transceiver: RtpTransceiver?) {
-                val track = transceiver?.receiver?.track() as? AudioTrack ?: return
-                remoteAudioTrack = track
-                applyViewerOutputState()
-            }
-
-            override fun onAddTrack(receiver: RtpReceiver?, mediaStreams: Array<out MediaStream>?) {
-                val track = receiver?.track() as? AudioTrack ?: return
-                remoteAudioTrack = track
-                applyViewerOutputState()
-            }
-
             override fun onDataChannel(dataChannel: DataChannel?) {
                 if (dataChannel == null) return
                 when (dataChannel.label()) {
                     "audio-pcm" -> {
-                        if (!warnedLegacyAdpcmHost) {
-                            warnedLegacyAdpcmHost = true
-                            ViewerStreamBus.update {
-                                it.copy(
-                                    notice = "Host is on an older SyncJam version — update both phones to v1.5.7+ for Opus audio."
-                                )
+                        audioDataChannel = dataChannel
+                        dataChannel.registerObserver(object : DataChannel.Observer {
+                            override fun onBufferedAmountChange(previousAmount: Long) {}
+                            override fun onStateChange() {}
+                            override fun onMessage(buffer: DataChannel.Buffer?) {
+                                if (buffer == null || !isRunning.get()) return
+                                val bytes = ByteArray(buffer.data.remaining())
+                                buffer.data.get(bytes)
+                                enqueueAudioPacket(bytes)
                             }
-                        }
+                        })
                     }
                     "control" -> {
                         controlChannel = dataChannel
@@ -512,17 +512,11 @@ class ServerlessViewerService : Service() {
                     pc.createAnswer(object : SimpleSdpObserver() {
                         override fun onCreateSuccess(desc: SessionDescription?) {
                             if (desc == null) return
-                            val tunedSdp = WebRtcIceHelper.tuneOpusSdp(
-                                sdp = desc.description,
-                                maxAverageBitrateBps = 96_000,
-                                stereo = true
-                            )
-                            val tunedDesc = SessionDescription(desc.type, tunedSdp)
                             pc.setLocalDescription(object : SimpleSdpObserver() {
                                 override fun onSetSuccess() {
                                     mainHandler.postDelayed({ publishAnswerNow() }, 8000)
                                 }
-                            }, tunedDesc)
+                            }, desc)
                         }
 
                         override fun onCreateFailure(error: String?) {
@@ -639,45 +633,411 @@ class ServerlessViewerService : Service() {
         mainHandler.postDelayed(object : Runnable {
             override fun run() {
                 if (!isRunning.get()) return
-                val pc = peerConnection
+                val losses = networkLossCount.getAndSet(0)
                 val dc = controlChannel
-                if (pc != null && dc != null && dc.state() == DataChannel.State.OPEN) {
-                    pc.getStats { report ->
-                        if (!isRunning.get()) return@getStats
-                        var totalLost = 0
-                        for (stat in report.statsMap.values) {
-                            if (stat.type == "inbound-rtp") {
-                                val kind = stat.members["kind"] as? String
-                                    ?: stat.members["mediaType"] as? String
-                                if (kind == "audio") {
-                                    val lost = (stat.members["packetsLost"] as? Number)?.toInt() ?: 0
-                                    if (lost > 0) totalLost += lost
-                                }
-                            }
-                        }
-                        val deltaLosses = if (totalLost > prevPacketsLost) {
-                            totalLost - prevPacketsLost
-                        } else {
-                            0
-                        }
-                        prevPacketsLost = totalLost
-                        val activeDc = controlChannel
-                        if (activeDc != null && activeDc.state() == DataChannel.State.OPEN) {
-                            val payload = JSONObject().apply {
-                                put("type", "net_health")
-                                put("losses", deltaLosses)
-                            }.toString().toByteArray(Charsets.UTF_8)
-                            val direct = ByteBuffer.allocateDirect(payload.size).apply {
-                                put(payload)
-                                flip()
-                            }
-                            runCatching { activeDc.send(DataChannel.Buffer(direct, false)) }
-                        }
+                if (dc != null && dc.state() == DataChannel.State.OPEN) {
+                    val payload = JSONObject().apply {
+                        put("type", "net_health")
+                        put("losses", losses)
+                    }.toString().toByteArray(Charsets.UTF_8)
+                    val direct = ByteBuffer.allocateDirect(payload.size).apply {
+                        put(payload)
+                        flip()
                     }
+                    runCatching { dc.send(DataChannel.Buffer(direct, false)) }
                 }
                 mainHandler.postDelayed(this, 2000L)
             }
         }, 2000L)
+    }
+
+    private fun enqueueAudioPacket(bytes: ByteArray) {
+        if (!isRunning.get() || bytes.isEmpty()) return
+
+        if (OpusPacketFormat.isOpusConfig(bytes)) {
+            val cfg = OpusPacketFormat.parseConfigPacket(bytes) ?: return
+            val tier = AudioQualityTier.entries.getOrNull(cfg.tierOrdinal) ?: AudioQualityTier.HIGH
+            currentReceiveTier = tier
+            pendingOpusConfig = cfg
+            pendingOpusConfigVersion += 1
+            synchronized(jitterLock) {
+                jitterLock.notifyAll()
+            }
+            return
+        }
+
+        val packet: QueuedAudioPacket = if (OpusPacketFormat.isOpusFrame(bytes)) {
+            val frame = OpusPacketFormat.parseFramePacket(bytes) ?: return
+            val tier = AudioQualityTier.entries.getOrNull(frame.tierOrdinal) ?: AudioQualityTier.HIGH
+            currentReceiveTier = tier
+            QueuedAudioPacket.OpusPacket(
+                seq = frame.seq,
+                tier = tier,
+                frameCount = frame.frameCount,
+                payload = frame.payload
+            )
+        } else {
+            val decoded = ImaAdpcmCodec.decodePacket(bytes) ?: return
+            val tier = AudioQualityTier.inferFromStream(decoded.sampleRate, decoded.channels)
+            currentReceiveTier = tier
+            val seq = synchronized(jitterLock) {
+                if (decoded.sequenceNumber >= 0) decoded.sequenceNumber else legacySeqFallback++
+            }
+            QueuedAudioPacket.AdpcmPacket(seq = seq, tier = tier, decoded = decoded)
+        }
+
+        synchronized(jitterLock) {
+            if (!isRunning.get()) return
+            val existingMax = jitterBuffer.lastEntry()?.key
+            if (existingMax != null && existingMax - packet.seq > 60) {
+                jitterBuffer.clear()
+            }
+            jitterBuffer[packet.seq] = packet
+            while (jitterBuffer.size > 40) {
+                val oldest = jitterBuffer.firstKey() ?: break
+                jitterBuffer.remove(oldest)
+            }
+            jitterLock.notifyAll()
+        }
+    }
+
+    private fun startPlayoutThread() {
+        val existing = playoutThread
+        if (existing != null && existing.isAlive) return
+        playoutThread = Thread {
+            runPlayoutLoop()
+        }.apply {
+            name = "SyncJamAudioPlayout"
+            start()
+        }
+    }
+
+    private fun queuedDurationMsLocked(): Long {
+        var total = 0L
+        for (pkt in jitterBuffer.values) {
+            total += pkt.durationMs
+        }
+        return total
+    }
+
+    private fun runPlayoutLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+        var opusDecoder: OpusStreamDecoder? = null
+        var appliedConfigVersion = -1
+        var expectedSeq = -1
+        var bufferedPlaying = false
+        var bufferStartMs = 0L
+        var missingSinceMs = 0L
+        var emptySinceMs = 0L
+        var lastLeft: Short = 0
+        var lastRight: Short = 0
+        var fadedOutSilence = true
+        var needSoftFadeIn = false
+
+        try {
+            while (isRunning.get() && !Thread.currentThread().isInterrupted) {
+                var packetToPlay: QueuedAudioPacket? = null
+                var emitFadeOut = false
+
+                synchronized(jitterLock) {
+                    if (!isRunning.get()) return@synchronized
+                    val now = SystemClock.elapsedRealtime()
+
+                    if (!bufferedPlaying) {
+                        if (jitterBuffer.isEmpty()) {
+                            bufferStartMs = 0L
+                            runCatching { jitterLock.wait(25L) }
+                            return@synchronized
+                        }
+                        if (bufferStartMs == 0L) {
+                            bufferStartMs = now
+                        }
+                        val queuedMs = queuedDurationMsLocked()
+                        val targetPrebuffer = currentReceiveTier.targetPrebufferMs
+                        if (queuedMs < targetPrebuffer && !(now - bufferStartMs >= 200L && queuedMs >= 40L)) {
+                            runCatching { jitterLock.wait(10L) }
+                            return@synchronized
+                        }
+                        bufferedPlaying = true
+                        bufferStartMs = 0L
+                        emptySinceMs = 0L
+                        missingSinceMs = 0L
+                        val firstSeq = jitterBuffer.firstKey()
+                        if (expectedSeq < 0 || !jitterBuffer.containsKey(expectedSeq)) {
+                            expectedSeq = firstSeq
+                        }
+                    }
+
+                    if (jitterBuffer.isEmpty()) {
+                        missingSinceMs = 0L
+                        if (emptySinceMs == 0L) {
+                            emptySinceMs = now
+                        }
+                        if (now - emptySinceMs >= 350L) {
+                            bufferedPlaying = false
+                            bufferStartMs = 0L
+                            needSoftFadeIn = true
+                            expectedSeq = -1
+                            if (!fadedOutSilence) {
+                                fadedOutSilence = true
+                                emitFadeOut = true
+                            } else {
+                                runCatching { jitterLock.wait(25L) }
+                            }
+                        } else {
+                            runCatching { jitterLock.wait(10L) }
+                        }
+                        return@synchronized
+                    }
+
+                    emptySinceMs = 0L
+                    if (expectedSeq < 0) {
+                        expectedSeq = jitterBuffer.firstKey()
+                    }
+                    while (jitterBuffer.isNotEmpty()) {
+                        val firstSeq = jitterBuffer.firstKey()
+                        if (firstSeq >= expectedSeq) break
+                        if (expectedSeq - firstSeq > 60) {
+                            expectedSeq = firstSeq
+                            break
+                        }
+                        jitterBuffer.remove(firstSeq)
+                    }
+
+                    if (jitterBuffer.isEmpty()) {
+                        runCatching { jitterLock.wait(10L) }
+                        return@synchronized
+                    }
+
+                    val direct = jitterBuffer.remove(expectedSeq)
+                    if (direct != null) {
+                        expectedSeq += 1
+                        missingSinceMs = 0L
+                        packetToPlay = direct
+                        return@synchronized
+                    }
+
+                    val firstSeq = jitterBuffer.firstKey()
+                    if (missingSinceMs == 0L) {
+                        missingSinceMs = now
+                    }
+                    val waitedMs = now - missingSinceMs
+                    val queuedMs = queuedDurationMsLocked()
+                    if (waitedMs < currentReceiveTier.missingWaitMs && queuedMs < 260L) {
+                        runCatching { jitterLock.wait(8L) }
+                        return@synchronized
+                    }
+
+                    networkLossCount.incrementAndGet()
+                    missingSinceMs = 0L
+                    if (firstSeq - expectedSeq > 8 || jitterBuffer.size >= 15) {
+                        expectedSeq = firstSeq
+                        packetToPlay = jitterBuffer.remove(expectedSeq)
+                        expectedSeq += 1
+                        needSoftFadeIn = true
+                    } else {
+                        expectedSeq += 1
+                        needSoftFadeIn = true
+                        if (!fadedOutSilence) {
+                            fadedOutSilence = true
+                            emitFadeOut = true
+                        }
+                    }
+                }
+
+                if (!isRunning.get()) break
+
+                if (emitFadeOut) {
+                    val ch = if (audioTrackChannels == 1) 1 else 2
+                    val sr = if (audioTrackSampleRate > 0) audioTrackSampleRate else 48000
+                    val fadeFrames = (sr * 8 / 1000).coerceIn(64, 480)
+                    val fadeBuf = ShortArray(fadeFrames * ch)
+                    for (i in 0 until fadeFrames) {
+                        val gain = 1.0f - (i + 1).toFloat() / fadeFrames.toFloat()
+                        fadeBuf[i * ch] = (lastLeft * gain).toInt().coerceIn(-32768, 32767).toShort()
+                        if (ch == 2) {
+                            fadeBuf[i * ch + 1] = (lastRight * gain).toInt().coerceIn(-32768, 32767).toShort()
+                        }
+                    }
+                    lastLeft = 0
+                    lastRight = 0
+                    writePcmSafely(fadeBuf, sr, ch)
+                    continue
+                }
+
+                val pkt = packetToPlay ?: continue
+                when (pkt) {
+                    is QueuedAudioPacket.OpusPacket -> {
+                        var dec = opusDecoder
+                        if (dec == null) {
+                            dec = OpusStreamDecoder()
+                            opusDecoder = dec
+                        }
+                        if (!dec.failed && pendingOpusConfigVersion != appliedConfigVersion) {
+                            val cfg = pendingOpusConfig
+                            if (cfg != null) {
+                                dec.configure(cfg)
+                            }
+                            appliedConfigVersion = pendingOpusConfigVersion
+                        }
+                        val pcm = if (!dec.failed) dec.decodeFrame(pkt.payload) else null
+                        if (pcm == null || dec.failed) {
+                            dec.release()
+                            opusDecoder = null
+                            if (sentOpusFallback.compareAndSet(false, true)) {
+                                mainHandler.post {
+                                    sendControlCommand(JSONObject().apply {
+                                        put("type", "audio_codec_fallback")
+                                    })
+                                    ViewerStreamBus.update {
+                                        it.copy(notice = "Switching to compatibility audio stream…")
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                        if (pcm.isEmpty()) continue
+                        if (needSoftFadeIn) {
+                            applySoftFadeIn(pcm, channels = 2, sampleRate = 48000)
+                            needSoftFadeIn = false
+                        }
+                        val n = pcm.size
+                        if (n >= 2) {
+                            lastLeft = pcm[n - 2]
+                            lastRight = pcm[n - 1]
+                        } else if (n == 1) {
+                            lastLeft = pcm[0]
+                            lastRight = pcm[0]
+                        }
+                        fadedOutSilence = (lastLeft.toInt() == 0 && lastRight.toInt() == 0)
+                        writePcmSafely(pcm, sampleRate = 48000, channels = 2)
+                    }
+
+                    is QueuedAudioPacket.AdpcmPacket -> {
+                        val d = pkt.decoded
+                        if (d.pcm.isEmpty()) continue
+                        if (needSoftFadeIn) {
+                            applySoftFadeIn(d.pcm, channels = d.channels, sampleRate = d.sampleRate)
+                            needSoftFadeIn = false
+                        }
+                        val n = d.pcm.size
+                        if (d.channels == 1) {
+                            lastLeft = d.pcm[n - 1]
+                            lastRight = lastLeft
+                        } else if (n >= 2) {
+                            lastLeft = d.pcm[n - 2]
+                            lastRight = d.pcm[n - 1]
+                        }
+                        fadedOutSilence = (lastLeft.toInt() == 0 && lastRight.toInt() == 0)
+                        writePcmSafely(d.pcm, sampleRate = d.sampleRate, channels = d.channels)
+                    }
+                }
+            }
+        } finally {
+            runCatching { opusDecoder?.release() }
+            releaseAudioTrackLocked()
+        }
+    }
+
+    private fun applySoftFadeIn(pcm: ShortArray, channels: Int, sampleRate: Int) {
+        val ch = channels.coerceIn(1, 2)
+        val rampFrames = (sampleRate * 4 / 1000).coerceIn(32, 240)
+        val totalSamples = minOf(pcm.size, rampFrames * ch)
+        if (totalSamples <= 0) return
+        for (i in 0 until totalSamples) {
+            val gain = i.toFloat() / totalSamples.toFloat()
+            pcm[i] = (pcm[i] * gain).toInt().coerceIn(-32768, 32767).toShort()
+        }
+    }
+
+    private fun writePcmSafely(pcm: ShortArray, sampleRate: Int, channels: Int) {
+        if (!isRunning.get() || pcm.isEmpty()) return
+        val track = ensureAudioTrackLocked(sampleRate, channels) ?: return
+        val written = runCatching {
+            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                track.play()
+            }
+            track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+        }.getOrElse { -1 }
+        if (written < 0) {
+            releaseAudioTrackLocked()
+            SystemClock.sleep(30L)
+        }
+    }
+
+    private fun ensureAudioTrackLocked(sampleRate: Int, channels: Int): AudioTrack? {
+        val ch = channels.coerceIn(1, 2)
+        synchronized(audioTrackLock) {
+            val existing = audioTrack
+            if (existing != null &&
+                audioTrackSampleRate == sampleRate &&
+                audioTrackChannels == ch &&
+                existing.state == AudioTrack.STATE_INITIALIZED
+            ) {
+                return existing
+            }
+            releaseAudioTrackLockedInternal()
+
+            val channelOut = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+            val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelOut, AudioFormat.ENCODING_PCM_16BIT)
+            if (minBuf <= 0) return null
+
+            val frameBytes = ch * 2
+            val targetMsBytes = (sampleRate.toLong() * frameBytes * 360L / 1000L).toInt()
+            val rawBufBytes = maxOf(minBuf * 4, targetMsBytes)
+            val alignedBufBytes = ((rawBufBytes + frameBytes - 1) / frameBytes) * frameBytes
+
+            val created = runCatching {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val fmt = AudioFormat.Builder()
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(channelOut)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .build()
+                AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(fmt)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(alignedBufBytes)
+                    .build()
+            }.getOrNull() ?: return null
+
+            if (created.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { created.release() }
+                return null
+            }
+
+            val volume = if (isMuted.get()) 0.0f else if (isDucked.get()) 0.25f else 1.0f
+            runCatching {
+                created.setVolume(volume)
+                created.play()
+            }
+            audioTrack = created
+            audioTrackSampleRate = sampleRate
+            audioTrackChannels = ch
+            return created
+        }
+    }
+
+    private fun releaseAudioTrackLocked() {
+        synchronized(audioTrackLock) {
+            releaseAudioTrackLockedInternal()
+        }
+    }
+
+    private fun releaseAudioTrackLockedInternal() {
+        val t = audioTrack
+        audioTrack = null
+        audioTrackSampleRate = 0
+        audioTrackChannels = 0
+        if (t != null) {
+            runCatching { t.pause() }
+            runCatching { t.flush() }
+            runCatching { t.release() }
+        }
     }
 
     private fun requestMediaAudioFocus() {
@@ -730,8 +1090,21 @@ class ServerlessViewerService : Service() {
         }
         ViewerStreamBus.update { ViewerStreamBus.UiState() }
 
-        remoteAudioTrack = null
-        runCatching { peerConnection?.setAudioPlayout(false) }
+        synchronized(jitterLock) {
+            jitterBuffer.clear()
+            jitterLock.notifyAll()
+        }
+        playoutThread?.let { t ->
+            t.interrupt()
+            if (t !== Thread.currentThread()) {
+                runCatching { t.join(400) }
+            }
+        }
+        playoutThread = null
+        releaseAudioTrackLocked()
+
+        runCatching { audioDataChannel?.close() }
+        audioDataChannel = null
         runCatching { controlChannel?.close() }
         controlChannel = null
         runCatching { peerConnection?.close() }
