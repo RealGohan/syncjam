@@ -8,6 +8,7 @@ import kotlin.math.ceil
 enum class AudioQualityTier(
     val id: String,
     val label: String,
+    val opusBitrateBps: Int,
     val sampleRate: Int,
     val channels: Int,
     val captureReadsPerPacket: Int,
@@ -17,6 +18,7 @@ enum class AudioQualityTier(
     HIGH(
         id = "high",
         label = "High",
+        opusBitrateBps = 64_000,
         sampleRate = 48000,
         channels = 2,
         captureReadsPerPacket = 1,
@@ -25,7 +27,8 @@ enum class AudioQualityTier(
     ),
     MEDIUM(
         id = "medium",
-        label = "Medium",
+        label = "Balanced",
+        opusBitrateBps = 36_000,
         sampleRate = 24000,
         channels = 2,
         captureReadsPerPacket = 2,
@@ -35,6 +38,7 @@ enum class AudioQualityTier(
     LOW(
         id = "low",
         label = "Low 4G",
+        opusBitrateBps = 20_000,
         sampleRate = 16000,
         channels = 1,
         captureReadsPerPacket = 2,
@@ -59,10 +63,10 @@ enum class AudioQualityMode(
     val shortLabel: String,
     val menuLabel: String
 ) {
-    LOW("low", "Low 4G", "Low — Bad 4G / Weak Internet (16k Mono • ~75 kbps)"),
-    MEDIUM("medium", "Medium", "Balanced — Standard 4G (24k Stereo • ~200 kbps)"),
-    HIGH("high", "High", "High — Wi-Fi / 5G (48k Stereo • ~400 kbps)"),
-    AUTO("auto", "Auto", "Auto — Adjusts automatically to internet speed");
+    LOW("low", "Low 4G", "Low 4G — Weak Internet (~20 kbps Opus)"),
+    MEDIUM("medium", "Balanced", "Balanced — Standard 4G (~36 kbps Opus Stereo)"),
+    HIGH("high", "High", "High — Wi-Fi / 5G (~64 kbps Opus Stereo)"),
+    AUTO("auto", "Auto", "Auto — Adapts bitrate cleanly (20–64 kbps Opus)");
 
     companion object {
         private const val PREFS_NAME = "syncjam_prefs"

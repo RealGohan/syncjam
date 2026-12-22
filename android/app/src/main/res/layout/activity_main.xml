@@ -937,18 +937,6 @@
                             android:text="IN-APP PLAYER • UBLOCK" />
 
                         <Button
-                            android:id="@+id/hostInAppHomeBtn"
-                            style="@style/SyncJamButtonReset"
-                            android:layout_width="wrap_content"
-                            android:layout_height="30dp"
-                            android:layout_marginEnd="6dp"
-                            android:background="@drawable/bg_btn_secondary"
-                            android:paddingHorizontal="10dp"
-                            android:text="YT Home"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="11sp" />
-
-                        <Button
                             android:id="@+id/hostTogglePlayerSizeBtn"
                             style="@style/SyncJamButtonReset"
                             android:layout_width="wrap_content"

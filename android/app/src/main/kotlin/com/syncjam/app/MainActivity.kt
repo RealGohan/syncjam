@@ -127,9 +127,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hostPlayerWebWrap: FrameLayout
     private var hostPlayerWebView: BackgroundAudioGeckoView? = null
     private var geckoPlayerFailed = false
-    private var hostInAppBrowseOpen = false
     private lateinit var hostTogglePlayerSizeBtn: Button
-    private lateinit var hostInAppHomeBtn: Button
     private lateinit var hostSongInput: EditText
     private lateinit var hostQueueCountText: TextView
     private lateinit var hostQueueContainer: LinearLayout
@@ -341,7 +339,7 @@ class MainActivity : AppCompatActivity() {
                 SyncJamGeckoEngine.attachView(view)
             }
         } else if (HostStreamBus.currentState.active &&
-            (HostStreamBus.currentState.activeQueueItem != null || hostInAppBrowseOpen)
+            HostStreamBus.currentState.activeQueueItem != null
         ) {
             ensureHostPlayerView()?.let { SyncJamGeckoEngine.attachView(it) }
         }
@@ -446,7 +444,6 @@ class MainActivity : AppCompatActivity() {
         hostInAppPlayerCard = findViewById(R.id.hostInAppPlayerCard)
         hostPlayerWebWrap = findViewById(R.id.hostPlayerWebWrap)
         hostTogglePlayerSizeBtn = findViewById(R.id.hostTogglePlayerSizeBtn)
-        hostInAppHomeBtn = findViewById(R.id.hostInAppHomeBtn)
         hostSongInput = findViewById(R.id.hostSongInput)
         hostQueueCountText = findViewById(R.id.hostQueueCountText)
         hostQueueContainer = findViewById(R.id.hostQueueContainer)
@@ -636,7 +633,6 @@ class MainActivity : AppCompatActivity() {
         hostToggleHandshakeBtn.text = if (hostHandshakeExpandedManually) "Hide" else "+ Add Friend"
 
         if (!state.active) {
-            hostInAppBrowseOpen = false
             hostPlayerWebView?.let { playerView ->
                 playerView.keepAliveInBackground = false
                 SyncJamGeckoEngine.detachView(playerView)
@@ -645,7 +641,7 @@ class MainActivity : AppCompatActivity() {
             hostPlayerWebView = null
             hostInAppPlayerCard.visibility = View.GONE
         } else {
-            val inAppActive = (state.activeQueueItem != null || hostInAppBrowseOpen) &&
+            val inAppActive = state.activeQueueItem != null &&
                 SyncJamGeckoEngine.isAvailable()
             if (inAppActive && activePanel != Panel.YT_ACCOUNT) {
                 if (hostInAppPlayerCard.visibility != View.VISIBLE) {
@@ -1600,9 +1596,6 @@ class MainActivity : AppCompatActivity() {
             hostPlayerCompact = !hostPlayerCompact
             applyHostPlayerSize()
         }
-        hostInAppHomeBtn.setOnClickListener {
-            openInAppYouTubeHome()
-        }
         hostBatteryBtn.setOnClickListener {
             openBatteryUnrestrictedSettings()
         }
@@ -1995,18 +1988,6 @@ class MainActivity : AppCompatActivity() {
         } else if (!hostState.active) {
             SyncJamGeckoEngine.pauseAndParkIfIdle()
         }
-    }
-
-    private fun openInAppYouTubeHome() {
-        if (!SyncJamGeckoEngine.isAvailable()) {
-            Toast.makeText(this, "In-app player is unavailable on this device.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        hostInAppBrowseOpen = true
-        hostPlayerCompact = false
-        ensureHostPlayerView()?.let { SyncJamGeckoEngine.attachView(it) }
-        SyncJamGeckoEngine.loadTrack(applicationContext, "https://music.youtube.com")
-        renderHostState(HostStreamBus.currentState)
     }
 
     private fun launchMediaProjectionConsent() {

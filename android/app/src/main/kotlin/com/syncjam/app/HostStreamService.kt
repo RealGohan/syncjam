@@ -50,15 +50,21 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpSender
+import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.audio.AudioDeviceModule
+import org.webrtc.audio.JavaAudioDeviceModule
 import java.nio.ByteBuffer
+import java.util.Arrays
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -211,9 +217,16 @@ class HostStreamService : Service() {
     private var platformMediaSession: MediaSession? = null
     private var peerConnectionFactory: PeerConnectionFactory? = null
     private var audioDeviceModule: AudioDeviceModule? = null
+    private var localAudioSource: AudioSource? = null
+    private var localAudioTrack: AudioTrack? = null
 
     private var audioRecord: AudioRecord? = null
     private var audioThread: Thread? = null
+    private val captureLock = Any()
+    private var captureScratchBytes = ByteArray(1920)
+    private var captureZeroBytes = ByteArray(1920)
+    private var captureSilentFrames = 15
+    private var captureRampSamplesRemaining = 0
     private val isStreaming = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var serverlessSeq = 0
@@ -267,6 +280,7 @@ class HostStreamService : Service() {
     }
     private var signalingSocket: WebSocket? = null
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
+    private val audioSenders = ConcurrentHashMap<String, RtpSender>()
     private val audioChannels = ConcurrentHashMap<String, DataChannel>()
     private val controlChannels = ConcurrentHashMap<String, DataChannel>()
 
@@ -739,7 +753,11 @@ class HostStreamService : Service() {
             }
         }, mainHandler)
 
-        initWebRtcFactoryOnly()
+        if (mode == MODE_SERVERLESS) {
+            initWebRtcFactoryForOpusHost()
+        } else {
+            initWebRtcFactoryOnly()
+        }
         startKeepAliveDummyDisplay(projection)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startAudioPlaybackCapture(projection)
@@ -752,6 +770,7 @@ class HostStreamService : Service() {
 
         if (mode == MODE_SERVERLESS) {
             createServerlessOffer()
+            scheduleAutoBitrateMonitor()
         } else {
             connectSignaling(serverOrigin)
         }
@@ -761,6 +780,26 @@ class HostStreamService : Service() {
         val (factory, adm) = WebRtcIceHelper.createMediaPeerConnectionFactory(applicationContext)
         peerConnectionFactory = factory
         audioDeviceModule = adm
+    }
+
+    private fun initWebRtcFactoryForOpusHost() {
+        val callback = JavaAudioDeviceModule.AudioBufferCallback { audioBuffer, _, channelCount, _, _, captureTimeNs ->
+            fillOpusCaptureBuffer(audioBuffer, channelCount, captureTimeNs)
+        }
+        val (factory, adm) = WebRtcIceHelper.createMediaPeerConnectionFactory(
+            context = applicationContext,
+            audioBufferCallback = callback,
+            disableMicAudioRecord = true
+        )
+        adm?.setSpeakerMute(true)
+        peerConnectionFactory = factory
+        audioDeviceModule = adm
+        val source = factory.createAudioSource(WebRtcIceHelper.createMusicAudioSourceConstraints())
+        val track = factory.createAudioTrack("syncjam-audio", source).apply {
+            setEnabled(true)
+        }
+        localAudioSource = source
+        localAudioTrack = track
     }
 
     /**
@@ -832,6 +871,12 @@ class HostStreamService : Service() {
         }
 
         audioRecord = recorder
+        if (mode == MODE_SERVERLESS) {
+            captureSilentFrames = 15
+            captureRampSamplesRemaining = 0
+            return
+        }
+
         recorder.startRecording()
 
         audioThread = Thread {
@@ -952,6 +997,124 @@ class HostStreamService : Service() {
         }
     }
 
+    private fun fillOpusCaptureBuffer(
+        audioBuffer: ByteBuffer,
+        channelCount: Int,
+        captureTimeNs: Long
+    ): Long {
+        audioBuffer.clear()
+        val capacity = audioBuffer.capacity()
+        val zeroBuf = if (captureZeroBytes.size == capacity) captureZeroBytes else ByteArray(capacity).also {
+            captureZeroBytes = it
+        }
+        val recorder = audioRecord
+        if (!isStreaming.get() || recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+            audioBuffer.put(zeroBuf)
+            SystemClock.sleep(10)
+            return captureTimeNs.takeIf { it > 0L } ?: System.nanoTime()
+        }
+
+        if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            val started = synchronized(captureLock) {
+                if (isStreaming.get() &&
+                    audioRecord === recorder &&
+                    recorder.state == AudioRecord.STATE_INITIALIZED &&
+                    recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING
+                ) {
+                    runCatching { recorder.startRecording() }.isSuccess
+                } else {
+                    recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                }
+            }
+            if (!started) {
+                audioBuffer.put(zeroBuf)
+                SystemClock.sleep(10)
+                return System.nanoTime()
+            }
+        }
+
+        val ch = channelCount.coerceIn(1, 2)
+        val neededStereoBytes = if (ch == 1) capacity * 2 else capacity
+        val scratch = if (captureScratchBytes.size == neededStereoBytes) {
+            captureScratchBytes
+        } else {
+            ByteArray(neededStereoBytes).also { captureScratchBytes = it }
+        }
+
+        var readTotal = 0
+        while (readTotal < neededStereoBytes && isStreaming.get()) {
+            val n = try {
+                recorder.read(scratch, readTotal, neededStereoBytes - readTotal, AudioRecord.READ_BLOCKING)
+            } catch (_: Throwable) {
+                -1
+            }
+            if (n <= 0) break
+            readTotal += n
+        }
+        if (readTotal < neededStereoBytes) {
+            Arrays.fill(scratch, readTotal, neededStereoBytes, 0)
+            if (readTotal == 0) {
+                SystemClock.sleep(10)
+            }
+        }
+
+        val sampleCount = neededStereoBytes / 2
+        var maxAbs = 0
+        for (i in 0 until sampleCount) {
+            val lo = scratch[i * 2].toInt() and 0xFF
+            val hi = scratch[i * 2 + 1].toInt()
+            val sample = (hi shl 8) or lo
+            val abs = kotlin.math.abs(sample)
+            if (abs > maxAbs) maxAbs = abs
+            if (maxAbs >= 32) break
+        }
+
+        if (maxAbs < 32) {
+            captureSilentFrames = (captureSilentFrames + 1).coerceAtMost(100)
+            if (captureSilentFrames >= 15) {
+                Arrays.fill(scratch, 0, neededStereoBytes, 0)
+                captureRampSamplesRemaining = 0
+            }
+        } else {
+            if (captureSilentFrames >= 4) {
+                captureRampSamplesRemaining = 288 * 2 // ~6ms soft fade-in @ 48kHz stereo
+            }
+            captureSilentFrames = 0
+        }
+
+        if (captureRampSamplesRemaining > 0) {
+            val stepTotal = 288 * 2
+            for (i in 0 until sampleCount) {
+                if (captureRampSamplesRemaining <= 0) break
+                val done = stepTotal - captureRampSamplesRemaining
+                val gain = done.toFloat() / stepTotal.toFloat()
+                val lo = scratch[i * 2].toInt() and 0xFF
+                val hi = scratch[i * 2 + 1].toInt()
+                val sample = (hi shl 8) or lo
+                val scaled = (sample * gain).toInt().coerceIn(-32768, 32767)
+                scratch[i * 2] = (scaled and 0xFF).toByte()
+                scratch[i * 2 + 1] = ((scaled shr 8) and 0xFF).toByte()
+                captureRampSamplesRemaining -= 1
+            }
+        }
+
+        audioBuffer.clear()
+        if (ch == 2) {
+            audioBuffer.put(scratch, 0, capacity)
+        } else {
+            val monoFrames = capacity / 2
+            for (f in 0 until monoFrames) {
+                val base = f * 4
+                val l = ((scratch[base + 1].toInt() shl 8) or (scratch[base].toInt() and 0xFF))
+                val r = ((scratch[base + 3].toInt() shl 8) or (scratch[base + 2].toInt() and 0xFF))
+                val mono = ((l + r) / 2).coerceIn(-32768, 32767)
+                audioBuffer.put((mono and 0xFF).toByte())
+                audioBuffer.put(((mono shr 8) and 0xFF).toByte())
+            }
+        }
+        return System.nanoTime()
+    }
+
     private fun attachControlChannel(peerId: String, pc: PeerConnection, peerLabel: String = "Friend") {
         val controlInit = DataChannel.Init().apply { ordered = true }
         val controlChannel = pc.createDataChannel("control", controlInit)
@@ -1065,6 +1228,7 @@ class HostStreamService : Service() {
             else -> AudioQualityTier.fromId(mode.id) ?: AudioQualityTier.HIGH
         }
         activeAudioTier = nextTier
+        applyOpusBitrateToAllPeers(nextTier)
         HostStreamBus.update {
             it.copy(audioQualityMode = mode.id, activeAudioTier = nextTier.id)
         }
@@ -1090,6 +1254,7 @@ class HostStreamService : Service() {
         lastDegradeAtMs = now
         autoCooldownUntilMs = now + if (bouncedSoonAfterUpgrade) 40000L else 20000L
         activeAudioTier = downgraded
+        applyOpusBitrateToAllPeers(downgraded)
         mainHandler.post {
             if (!isStreaming.get() || requestedQualityMode != AudioQualityMode.AUTO) return@post
             HostStreamBus.update { it.copy(activeAudioTier = downgraded.id) }
@@ -1116,11 +1281,31 @@ class HostStreamService : Service() {
         lastUpgradeAtMs = now
         autoCooldownUntilMs = now + 15000L
         activeAudioTier = upgraded
+        applyOpusBitrateToAllPeers(upgraded)
         mainHandler.post {
             if (!isStreaming.get() || requestedQualityMode != AudioQualityMode.AUTO) return@post
             HostStreamBus.update { it.copy(activeAudioTier = upgraded.id) }
             broadcastAudioQuality()
         }
+    }
+
+    private fun applyOpusBitrateToAllPeers(tier: AudioQualityTier) {
+        for (sender in audioSenders.values) {
+            WebRtcIceHelper.applySenderAudioBitrate(sender, tier)
+        }
+    }
+
+    private fun scheduleAutoBitrateMonitor() {
+        mainHandler.postDelayed(object : Runnable {
+            override fun run() {
+                if (!isStreaming.get() || mode != MODE_SERVERLESS) return
+                if (requestedQualityMode == AudioQualityMode.AUTO && connectedPeers.isNotEmpty()) {
+                    val now = SystemClock.elapsedRealtime()
+                    maybeStepUpAutoTier(now, 0L)
+                }
+                mainHandler.postDelayed(this, 4000L)
+            }
+        }, 4000L)
     }
 
     private fun broadcastAudioQuality() {
@@ -1247,6 +1432,7 @@ class HostStreamService : Service() {
             !connectedPeers.contains(prevPeerId) &&
             !appliedAnswersByPeer.containsKey(prevPeerId)
         ) {
+            audioSenders.remove(prevPeerId)
             runCatching { audioChannels.remove(prevPeerId)?.close() }
             runCatching { controlChannels.remove(prevPeerId)?.close() }
             runCatching { peerConnections.remove(prevPeerId)?.close() }
@@ -1327,7 +1513,10 @@ class HostStreamService : Service() {
                                 status = buildConnectedStatus(total)
                             )
                         }
-                        mainHandler.post { syncQueueToBusAndPeers() }
+                        mainHandler.post {
+                            WebRtcIceHelper.applySenderAudioBitrate(audioSenders[peerId], activeAudioTier)
+                            syncQueueToBusAndPeers()
+                        }
                     }
                     PeerConnection.IceConnectionState.FAILED -> {
                         connectedPeers.remove(peerId)
@@ -1362,7 +1551,10 @@ class HostStreamService : Service() {
                                 status = buildConnectedStatus(total)
                             )
                         }
-                        mainHandler.post { syncQueueToBusAndPeers() }
+                        mainHandler.post {
+                            WebRtcIceHelper.applySenderAudioBitrate(audioSenders[peerId], activeAudioTier)
+                            syncQueueToBusAndPeers()
+                        }
                     }
                     PeerConnection.PeerConnectionState.FAILED -> {
                         connectedPeers.remove(peerId)
@@ -1384,6 +1576,7 @@ class HostStreamService : Service() {
                     PeerConnection.PeerConnectionState.CLOSED -> {
                         connectedPeers.remove(peerId)
                         if (newState == PeerConnection.PeerConnectionState.CLOSED) {
+                            audioSenders.remove(peerId)
                             runCatching { audioChannels.remove(peerId)?.close() }
                             runCatching { controlChannels.remove(peerId)?.close() }
                             peerConnections.remove(peerId)
@@ -1409,12 +1602,26 @@ class HostStreamService : Service() {
 
         peerConnections[peerId] = peerConn
 
-        WebRtcIceHelper.createAudioDataChannel(peerConn)?.let { audioChannels[peerId] = it }
+        val track = localAudioTrack
+        if (track != null) {
+            val init = RtpTransceiver.RtpTransceiverInit(
+                RtpTransceiver.RtpTransceiverDirection.SEND_ONLY,
+                listOf("syncjam-stream")
+            )
+            val transceiver = runCatching { peerConn.addTransceiver(track, init) }.getOrNull()
+            val sender = transceiver?.sender ?: runCatching { peerConn.addTrack(track, listOf("syncjam-stream")) }.getOrNull()
+            if (sender != null) {
+                audioSenders[peerId] = sender
+                WebRtcIceHelper.applySenderAudioBitrate(sender, activeAudioTier)
+            }
+        }
         attachControlChannel(peerId, peerConn, peerLabel = "Friend $slotNum")
 
         peerConn.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(desc: SessionDescription?) {
                 if (desc == null) return
+                val tunedSdp = WebRtcIceHelper.tuneOpusSdp(desc.description, maxAverageBitrateBps = 96_000, stereo = true)
+                val tunedDesc = SessionDescription(desc.type, tunedSdp)
                 peerConn.setLocalDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
                         mainHandler.postDelayed({ publishOfferNow() }, 8000)
@@ -1423,7 +1630,7 @@ class HostStreamService : Service() {
                     override fun onSetFailure(error: String?) {
                         HostStreamBus.update { it.copy(error = "Local offer failed: ${error ?: "unknown"}") }
                     }
-                }, desc)
+                }, tunedDesc)
             }
 
             override fun onCreateFailure(error: String?) {
@@ -1596,6 +1803,14 @@ class HostStreamService : Service() {
         signalingSocket?.close(1000, "stopped")
         signalingSocket = null
 
+        val rec = synchronized(captureLock) {
+            val r = audioRecord
+            audioRecord = null
+            r
+        }
+        runCatching { rec?.stop() }
+
+        audioSenders.clear()
         audioChannels.values.forEach { runCatching { it.close() } }
         audioChannels.clear()
         controlChannels.values.forEach { runCatching { it.close() } }
@@ -1603,9 +1818,6 @@ class HostStreamService : Service() {
         peerConnections.values.forEach { runCatching { it.close() } }
         peerConnections.clear()
 
-        val rec = audioRecord
-        audioRecord = null
-        runCatching { rec?.stop() }
         audioThread?.let { t ->
             t.interrupt()
             if (t !== Thread.currentThread()) {
@@ -1613,12 +1825,18 @@ class HostStreamService : Service() {
             }
         }
         audioThread = null
-        runCatching { rec?.release() }
+
+        runCatching { localAudioTrack?.setEnabled(false) }
+        runCatching { localAudioTrack?.dispose() }
+        localAudioTrack = null
+        runCatching { localAudioSource?.dispose() }
+        localAudioSource = null
 
         runCatching { peerConnectionFactory?.dispose() }
         peerConnectionFactory = null
         runCatching { audioDeviceModule?.release() }
         audioDeviceModule = null
+        runCatching { rec?.release() }
         runCatching { keepAliveVirtualDisplay?.release() }
         keepAliveVirtualDisplay = null
         runCatching { keepAliveImageReader?.setOnImageAvailableListener(null, null) }
