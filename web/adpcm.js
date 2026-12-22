@@ -113,17 +113,19 @@ export function encodeImaAdpcmPacket(pcmInterleaved, channels = 2, sampleRate = 
  */
 export function decodeImaAdpcmPacket(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  if (bytes.length < 16 || bytes[0] !== 0x53 || bytes[1] !== 0x4a) {
+  if (bytes.length < 16 || bytes[0] !== 0x53 || (bytes[1] !== 0x4a && bytes[1] !== 0x32)) {
     return null;
   }
 
+  const isSequenced = bytes[1] === 0x32;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const channels = bytes[2];
   if (channels < 1 || channels > 2) return null;
 
   const sampleRate = view.getUint32(4, true);
   const frameCount = view.getUint32(8, true);
-  const headerSize = 12 + channels * 4;
+  const stateBase = isSequenced ? 16 : 12;
+  const headerSize = stateBase + channels * 4;
   const requiredBytes = headerSize + Math.ceil((frameCount * channels) / 2);
   if (bytes.length < requiredBytes || sampleRate <= 0) {
     return null;
@@ -132,7 +134,7 @@ export function decodeImaAdpcmPacket(input) {
   const predictors = new Int32Array(channels);
   const stepIndices = new Int32Array(channels);
   for (let ch = 0; ch < channels; ch += 1) {
-    const base = 12 + ch * 4;
+    const base = stateBase + ch * 4;
     predictors[ch] = view.getInt16(base, true);
     stepIndices[ch] = clamp(bytes[base + 2], 0, 88);
   }

@@ -51,12 +51,19 @@ Install the same `SyncJam` APK (`arm64-v8a`, Android 8.0+ / Hosting requires And
 
 ---
 
-## Recent Changes (`v1.5.2`)
+## Recent Changes (`v1.5.3`)
+
+- **Fixed `AudioTrack` Pointer Crash on Android 16 / Route Changes:** Synchronized `AudioTrack` lifecycle & writes, guaranteed ordered shutdown before native `release()`, added `STATE_INITIALIZED` verification, and wrapped `play()`/`write()` with automatic recovery when Bluetooth or OS audio routing invalidates the track (`Nothing A001T` / Android 16 crash fix).
+- **Smoother Bluetooth & 5G Audio Playback:**
+  - Added sequenced `'S2'` IMA ADPCM packets (`ImaAdpcmCodec.kt`) + smooth packet-loss concealment (`generateConcealmentPcm`) and kept `'SJ'` compatibility.
+  - Enabled an `80 ms` PR-SCTP retransmit window (`ordered = false, maxRetransmitTimeMs = 80`) over WebRTC and an ordered `~100 ms` jitter buffer + `>= 200 ms` `AudioTrack` ring buffer in `ServerlessViewerService.kt`.
+  - Configured WebRTC `JavaAudioDeviceModule` (`USAGE_MEDIA` / `CONTENT_TYPE_MUSIC`, AEC/NS off) and listener `AudioFocusRequest` so Bluetooth headsets stay in high-quality A2DP media mode.
+
+### Earlier in `v1.5.2`
 
 - **Native InnerTube Playlist Sync (`HTTP 403` Fix):** Moved YouTube Music playlist and track API calls from WebExtension `background.js` (where `fetch()` sends `Origin: moz-extension://...`) into native Kotlin `OkHttpClient` (`SongResolver.kt`) with proper `Origin: https://music.youtube.com`, `Referer`, `User-Agent`, cookies, and `SAPISIDHASH` signing plus automatic session refresh.
 - **Fast Startup & Zero Song-Switch Delay:** Removed eager `GeckoRuntime` initialization at cold launch, skipped account checks during `/watch` playback in `content.js`, added a fast-path guard to `SyncJamGeckoEngine.attachView()`, separated temporary auth view from the player view, and parked `GeckoSession` to `about:blank` + inactive when idle.
-- **Auto-Closing Login & Cleaner Controls:** Replaced the multi-button browser toolbar inside the Sign-In sheet with an auto-closing flow and a native account action dialog; removed clutter from the Now Playing header.
-- **New Studio-Dark Icon & Keyboard Polish:** Updated adaptive/round launcher vectors (`ic_launcher_*`, `ic_logo_syncjam`) and enabled `android:windowSoftInputMode="adjustResize"`.
+- **Auto-Closing Login & Studio-Dark Icon:** Replaced the multi-button browser toolbar inside the Sign-In sheet with an auto-closing flow and a native account action dialog, updated adaptive/round launcher vectors (`ic_launcher_*`, `ic_logo_syncjam`), and enabled `adjustResize`.
 
 ### Strict 5G NAT Troubleshooting
 - Most Wi-Fi and mobile connections connect directly peer-to-peer.

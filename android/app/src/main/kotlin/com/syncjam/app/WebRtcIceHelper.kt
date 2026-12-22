@@ -1,13 +1,18 @@
 package com.syncjam.app
 
+import android.content.Context
+import android.media.AudioAttributes
 import org.json.JSONArray
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import org.webrtc.audio.AudioDeviceModule
+import org.webrtc.audio.JavaAudioDeviceModule
 
 object WebRtcIceHelper {
     val DEFAULT_STUN_URLS = listOf(
@@ -26,6 +31,49 @@ object WebRtcIceHelper {
             iceCandidatePoolSize = 2
             enableIceGatheringOnAnyAddressPorts = true
         }
+    }
+
+    /**
+     * Builds a PeerConnectionFactory explicitly configured for stereo music media attributes
+     * (never voice-call SCO mode) so Bluetooth headphones stay in high-quality A2DP mode.
+     */
+    fun createMediaPeerConnectionFactory(context: Context): Pair<PeerConnectionFactory, AudioDeviceModule?> {
+        val appContext = context.applicationContext
+        PeerConnectionFactory.initialize(
+            PeerConnectionFactory.InitializationOptions.builder(appContext)
+                .createInitializationOptions()
+        )
+        val adm = runCatching {
+            val mediaAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+            JavaAudioDeviceModule.builder(appContext)
+                .setUseStereoOutput(true)
+                .setUseStereoInput(true)
+                .setUseHardwareAcousticEchoCanceler(false)
+                .setUseHardwareNoiseSuppressor(false)
+                .setAudioAttributes(mediaAttrs)
+                .createAudioDeviceModule()
+        }.getOrNull()
+
+        val builder = PeerConnectionFactory.builder()
+        if (adm != null) {
+            builder.setAudioDeviceModule(adm)
+        }
+        return builder.createPeerConnectionFactory() to adm
+    }
+
+    /**
+     * Creates an unordered DataChannel with a short 80ms retransmit window so lost 5G packets
+     * recover quickly without stalling newer audio frames or overflowing the jitter buffer.
+     */
+    fun createAudioDataChannel(peerConn: PeerConnection): DataChannel? {
+        val dcInit = DataChannel.Init().apply {
+            ordered = false
+            maxRetransmitTimeMs = 80
+        }
+        return peerConn.createDataChannel("audio-pcm", dcInit)
     }
 
     fun parseIceServers(jsonText: String?): List<PeerConnection.IceServer> {

@@ -54,6 +54,7 @@ import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import org.webrtc.audio.AudioDeviceModule
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -193,6 +194,7 @@ class HostStreamService : Service() {
     private var audioFocusRequest: AudioFocusRequest? = null
     private var platformMediaSession: MediaSession? = null
     private var peerConnectionFactory: PeerConnectionFactory? = null
+    private var audioDeviceModule: AudioDeviceModule? = null
 
     private var audioRecord: AudioRecord? = null
     private var audioThread: Thread? = null
@@ -712,12 +714,9 @@ class HostStreamService : Service() {
     }
 
     private fun initWebRtcFactoryOnly() {
-        PeerConnectionFactory.initialize(
-            PeerConnectionFactory.InitializationOptions.builder(applicationContext)
-                .createInitializationOptions()
-        )
-        peerConnectionFactory = PeerConnectionFactory.builder()
-            .createPeerConnectionFactory()
+        val (factory, adm) = WebRtcIceHelper.createMediaPeerConnectionFactory(applicationContext)
+        peerConnectionFactory = factory
+        audioDeviceModule = adm
     }
 
     /**
@@ -764,7 +763,7 @@ class HostStreamService : Service() {
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val frameSamples = 960 * channels // 20ms @ 48kHz stereo
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelMask, encoding)
-        val bufferBytes = maxOf(minBuf * 2, frameSamples * 4)
+        val bufferBytes = maxOf(minBuf * 4, frameSamples * 8)
 
         val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -792,11 +791,20 @@ class HostStreamService : Service() {
         recorder.startRecording()
 
         audioThread = Thread {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val pcmBuffer = ShortArray(frameSamples)
+            var packetSeq = 0
             while (isStreaming.get()) {
                 val read = recorder.read(pcmBuffer, 0, pcmBuffer.size, AudioRecord.READ_BLOCKING)
                 if (read <= 0 || audioChannels.isEmpty()) continue
-                val encoded = ImaAdpcmCodec.encodePacket(pcmBuffer, read, channels, sampleRate)
+                val seq = packetSeq++
+                val encoded = ImaAdpcmCodec.encodePacket(
+                    pcmInterleaved = pcmBuffer,
+                    sampleCount = read,
+                    channels = channels,
+                    sampleRate = sampleRate,
+                    sequenceNumber = seq
+                )
                 for (dc in audioChannels.values) {
                     if (dc.state() == DataChannel.State.OPEN && dc.bufferedAmount() < 65536L) {
                         runCatching {
@@ -1183,11 +1191,7 @@ class HostStreamService : Service() {
 
         peerConnections[peerId] = peerConn
 
-        val dcInit = DataChannel.Init().apply {
-            ordered = false
-            maxRetransmits = 0
-        }
-        audioChannels[peerId] = peerConn.createDataChannel("audio-pcm", dcInit)
+        WebRtcIceHelper.createAudioDataChannel(peerConn)?.let { audioChannels[peerId] = it }
         attachControlChannel(peerId, peerConn, peerLabel = "Friend $slotNum")
 
         peerConn.createOffer(object : SimpleSdpObserver() {
@@ -1309,11 +1313,7 @@ class HostStreamService : Service() {
 
         peerConnections[viewerId] = pc
 
-        val dcInit = DataChannel.Init().apply {
-            ordered = false
-            maxRetransmits = 0
-        }
-        audioChannels[viewerId] = pc.createDataChannel("audio-pcm", dcInit)
+        WebRtcIceHelper.createAudioDataChannel(pc)?.let { audioChannels[viewerId] = it }
         attachControlChannel(viewerId, pc)
 
         pc.createOffer(object : SdpObserver {
@@ -1384,16 +1384,22 @@ class HostStreamService : Service() {
         peerConnections.values.forEach { runCatching { it.close() } }
         peerConnections.clear()
 
-        runCatching { audioThread?.interrupt() }
-        audioThread = null
-        runCatching {
-            audioRecord?.stop()
-            audioRecord?.release()
-        }
+        val rec = audioRecord
         audioRecord = null
+        runCatching { rec?.stop() }
+        audioThread?.let { t ->
+            t.interrupt()
+            if (t !== Thread.currentThread()) {
+                runCatching { t.join(400) }
+            }
+        }
+        audioThread = null
+        runCatching { rec?.release() }
 
         runCatching { peerConnectionFactory?.dispose() }
         peerConnectionFactory = null
+        runCatching { audioDeviceModule?.release() }
+        audioDeviceModule = null
         runCatching { keepAliveVirtualDisplay?.release() }
         keepAliveVirtualDisplay = null
         runCatching { keepAliveImageReader?.setOnImageAvailableListener(null, null) }

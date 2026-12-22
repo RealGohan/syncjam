@@ -9,7 +9,9 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -17,6 +19,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -27,8 +30,9 @@ import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.SessionDescription
+import org.webrtc.audio.AudioDeviceModule
 import java.nio.ByteBuffer
-import java.util.concurrent.Executors
+import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 object ViewerStreamBus {
@@ -204,15 +208,36 @@ object ViewerStreamBus {
 class ServerlessViewerService : Service() {
 
     private var peerConnectionFactory: PeerConnectionFactory? = null
+    private var audioDeviceModule: AudioDeviceModule? = null
     private var peerConnection: PeerConnection? = null
+    @Volatile
     private var audioTrack: AudioTrack? = null
     private var audioChannel: DataChannel? = null
     private var controlChannel: DataChannel? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private val audioExecutor = Executors.newSingleThreadExecutor()
+    private var audioFocusRequest: AudioFocusRequest? = null
     private val isMuted = AtomicBoolean(false)
+    private val isDucked = AtomicBoolean(false)
+    private val isRunning = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val audioLock = Any()
+    private val jitterLock = Object()
+    private val jitterQueue = TreeMap<Int, ImaAdpcmCodec.DecodedPcm>()
+    private var playoutThread: Thread? = null
+    private var legacyPacketSeq = 0
+    private var expectedNextSeq: Int? = null
+    private var isPrebuffering = true
+    private var prebufferStartMs = 0L
+    private var missingWaitStartMs = 0L
+    private var lastPacketReceivedAtMs = 0L
+    private var consecutiveConcealFrames = 0
+    private var lastSampleLeft: Short = 0
+    private var lastSampleRight: Short = 0
+    private var lastChannels = 2
+    private var lastSampleRate = 48000
+    private var lastFrameCount = 960
 
     override fun onCreate() {
         super.onCreate()
@@ -258,7 +283,6 @@ class ServerlessViewerService : Service() {
 
     override fun onDestroy() {
         cleanupResources()
-        audioExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -266,6 +290,9 @@ class ServerlessViewerService : Service() {
 
     fun setAudioMuted(muted: Boolean) {
         isMuted.set(muted)
+        if (muted) {
+            resetJitterBuffer()
+        }
         ViewerStreamBus.update { it.copy(muted = muted) }
     }
 
@@ -291,15 +318,13 @@ class ServerlessViewerService : Service() {
     ) {
         cleanupResources()
         acquireBackgroundLocks()
+        requestMediaAudioFocus()
+        startPlayoutThread()
         ViewerStreamBus.activeService = this
 
-        PeerConnectionFactory.initialize(
-            PeerConnectionFactory.InitializationOptions.builder(applicationContext)
-                .createInitializationOptions()
-        )
-        val factory = PeerConnectionFactory.builder()
-            .createPeerConnectionFactory()
+        val (factory, adm) = WebRtcIceHelper.createMediaPeerConnectionFactory(applicationContext)
         peerConnectionFactory = factory
+        audioDeviceModule = adm
 
         ViewerStreamBus.update {
             ViewerStreamBus.UiState(
@@ -379,10 +404,10 @@ class ServerlessViewerService : Service() {
                             override fun onBufferedAmountChange(previousAmount: Long) {}
                             override fun onStateChange() {}
                             override fun onMessage(buffer: DataChannel.Buffer?) {
-                                if (buffer == null || isMuted.get()) return
+                                if (buffer == null || !isRunning.get() || isMuted.get()) return
                                 val bytes = ByteArray(buffer.data.remaining())
                                 buffer.data.get(bytes)
-                                audioExecutor.execute { playAdpcmPacket(bytes) }
+                                enqueueAudioPacket(bytes)
                             }
                         })
                     }
@@ -546,49 +571,309 @@ class ServerlessViewerService : Service() {
         )
     }
 
-    private fun playAdpcmPacket(packet: ByteArray) {
+    private fun startPlayoutThread() {
+        isRunning.set(true)
+        resetJitterBuffer()
+        playoutThread = Thread {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            try {
+                runPlayoutLoop()
+            } catch (_: InterruptedException) {
+                // Clean exit when stopping or reconnecting the viewer service.
+            }
+        }.apply {
+            name = "SyncJamAudioPlayout"
+            start()
+        }
+    }
+
+    private fun resetJitterBuffer() {
+        synchronized(jitterLock) {
+            jitterQueue.clear()
+            expectedNextSeq = null
+            isPrebuffering = true
+            prebufferStartMs = 0L
+            missingWaitStartMs = 0L
+            consecutiveConcealFrames = 0
+            jitterLock.notifyAll()
+        }
+    }
+
+    private fun enqueueAudioPacket(packet: ByteArray) {
         val decoded = ImaAdpcmCodec.decodePacket(packet) ?: return
         if (decoded.pcm.isEmpty()) return
 
-        var track = audioTrack
-        if (track == null || track.sampleRate != decoded.sampleRate || track.channelCount != decoded.channels) {
-            runCatching {
-                track?.stop()
-                track?.release()
+        synchronized(jitterLock) {
+            if (!isRunning.get() || isMuted.get()) return
+            val now = SystemClock.elapsedRealtime()
+            val seq = if (decoded.sequenceNumber >= 0) decoded.sequenceNumber else legacyPacketSeq++
+
+            if (expectedNextSeq == null) {
+                expectedNextSeq = seq
+                isPrebuffering = true
+                prebufferStartMs = now
             }
-            val channelMask = if (decoded.channels == 1) {
+
+            val expected = expectedNextSeq!!
+            if ((seq - expected) < 0) {
+                return
+            }
+
+            jitterQueue[seq] = decoded
+            while (jitterQueue.size > MAX_JITTER_PACKETS) {
+                jitterQueue.pollFirstEntry()
+                val nextHead = jitterQueue.firstKey()
+                expectedNextSeq = nextHead
+            }
+            lastPacketReceivedAtMs = now
+            jitterLock.notifyAll()
+        }
+    }
+
+    private fun runPlayoutLoop() {
+        while (isRunning.get() && !Thread.currentThread().isInterrupted) {
+            var frameToPlay: ImaAdpcmCodec.DecodedPcm? = null
+            var concealmentPcm: ShortArray? = null
+            var cSampleRate = lastSampleRate
+            var cChannels = lastChannels
+
+            synchronized(jitterLock) {
+                if (!isRunning.get()) return
+
+                if (isMuted.get()) {
+                    jitterLock.wait(50L)
+                    return@synchronized
+                }
+
+                val now = SystemClock.elapsedRealtime()
+                if (isPrebuffering) {
+                    val waitElapsed = if (prebufferStartMs > 0L) now - prebufferStartMs else 0L
+                    val ready = jitterQueue.size >= TARGET_JITTER_FRAMES ||
+                        (jitterQueue.isNotEmpty() && waitElapsed >= MAX_PREBUFFER_WAIT_MS)
+                    if (!ready) {
+                        if (jitterQueue.isEmpty()) {
+                            prebufferStartMs = now
+                        }
+                        jitterLock.wait(15L)
+                        return@synchronized
+                    }
+                    isPrebuffering = false
+                    expectedNextSeq = jitterQueue.firstKey()
+                    missingWaitStartMs = 0L
+                    consecutiveConcealFrames = 0
+                }
+
+                if (jitterQueue.isEmpty()) {
+                    val dryMs = if (lastPacketReceivedAtMs > 0L) now - lastPacketReceivedAtMs else 0L
+                    if (dryMs >= SILENCE_REBUFFER_MS) {
+                        isPrebuffering = true
+                        expectedNextSeq = null
+                        prebufferStartMs = now
+                        missingWaitStartMs = 0L
+                    }
+                    jitterLock.wait(15L)
+                    return@synchronized
+                }
+
+                val targetSeq = expectedNextSeq ?: jitterQueue.firstKey()
+                val firstSeq = jitterQueue.firstKey()
+                if ((firstSeq - targetSeq) <= 0) {
+                    val entry = jitterQueue.pollFirstEntry()
+                    if (entry != null) {
+                        frameToPlay = entry.value
+                        expectedNextSeq = entry.key + 1
+                        missingWaitStartMs = 0L
+                        consecutiveConcealFrames = 0
+                    }
+                } else {
+                    if (missingWaitStartMs == 0L) {
+                        missingWaitStartMs = now
+                    }
+                    val waitedMs = now - missingWaitStartMs
+                    if (jitterQueue.size < TARGET_JITTER_FRAMES + 1 && waitedMs < MAX_WAIT_FOR_MISSING_MS) {
+                        jitterLock.wait(10L)
+                        return@synchronized
+                    }
+                    expectedNextSeq = targetSeq + 1
+                    missingWaitStartMs = 0L
+                    consecutiveConcealFrames += 1
+                    cSampleRate = lastSampleRate
+                    cChannels = lastChannels
+                    concealmentPcm = ImaAdpcmCodec.generateConcealmentPcm(
+                        lastLeft = lastSampleLeft,
+                        lastRight = lastSampleRight,
+                        channels = lastChannels,
+                        frameCount = lastFrameCount,
+                        consecutiveLosses = consecutiveConcealFrames
+                    )
+                }
+            }
+
+            val pkt = frameToPlay
+            if (pkt != null) {
+                val ch = pkt.channels.coerceIn(1, 2)
+                lastSampleRate = pkt.sampleRate
+                lastChannels = ch
+                lastFrameCount = pkt.frameCount
+                if (pkt.pcm.size >= ch) {
+                    val lastIdx = pkt.pcm.size - ch
+                    lastSampleLeft = pkt.pcm[lastIdx]
+                    lastSampleRight = if (ch == 2) pkt.pcm[lastIdx + 1] else pkt.pcm[lastIdx]
+                }
+                writePcmSafely(pkt.pcm, pkt.sampleRate, ch)
+            } else if (concealmentPcm != null) {
+                val pcm = concealmentPcm!!
+                val ch = cChannels.coerceIn(1, 2)
+                if (pcm.size >= ch) {
+                    val lastIdx = pcm.size - ch
+                    lastSampleLeft = pcm[lastIdx]
+                    lastSampleRight = if (ch == 2) pcm[lastIdx + 1] else pcm[lastIdx]
+                }
+                writePcmSafely(pcm, cSampleRate, ch)
+            }
+        }
+    }
+
+    private fun writePcmSafely(pcm: ShortArray, sampleRate: Int, channels: Int) {
+        if (pcm.isEmpty() || !isRunning.get() || isMuted.get()) return
+        val track = ensureAudioTrackLocked(sampleRate, channels) ?: return
+        val written = try {
+            track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+        } catch (_: Throwable) {
+            AudioTrack.ERROR_DEAD_OBJECT
+        }
+        if (written < 0) {
+            synchronized(audioLock) {
+                if (audioTrack === track) {
+                    releaseAudioTrackLocked()
+                }
+            }
+        }
+    }
+
+    private fun ensureAudioTrackLocked(sampleRate: Int, channels: Int): AudioTrack? {
+        synchronized(audioLock) {
+            if (!isRunning.get()) return null
+            val existing = audioTrack
+            if (existing != null &&
+                existing.state == AudioTrack.STATE_INITIALIZED &&
+                existing.sampleRate == sampleRate &&
+                existing.channelCount == channels
+            ) {
+                if (existing.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    val started = runCatching { existing.play() }.isSuccess
+                    if (!started) {
+                        releaseAudioTrackLocked()
+                    } else {
+                        return existing
+                    }
+                } else {
+                    return existing
+                }
+            } else if (existing != null) {
+                releaseAudioTrackLocked()
+            }
+
+            val channelMask = if (channels == 1) {
                 AudioFormat.CHANNEL_OUT_MONO
             } else {
                 AudioFormat.CHANNEL_OUT_STEREO
             }
             val minBuf = AudioTrack.getMinBufferSize(
-                decoded.sampleRate,
+                sampleRate,
                 channelMask,
                 AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(decoded.pcm.size * 4)
+            )
+            if (minBuf <= 0) return null
 
-            track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(decoded.sampleRate)
-                        .setChannelMask(channelMask)
-                        .build()
-                )
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(minBuf)
-                .build()
-            track.play()
-            audioTrack = track
+            // Target >= 200ms hardware buffer to keep Bluetooth A2DP streams glitch-free on 5G jitter.
+            val target200MsBytes = (sampleRate * channels * 2) / 5
+            val bufferBytes = maxOf(minBuf * 3, target200MsBytes)
+
+            val created = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(channelMask)
+                            .build()
+                    )
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(bufferBytes)
+                    .build()
+            }.getOrNull() ?: return null
+
+            if (created.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { created.release() }
+                return null
+            }
+
+            val playOk = runCatching {
+                created.setVolume(if (isDucked.get()) 0.25f else 1.0f)
+                created.play()
+            }.isSuccess
+            if (!playOk) {
+                runCatching { created.release() }
+                return null
+            }
+
+            audioTrack = created
+            return created
         }
+    }
 
-        track.write(decoded.pcm, 0, decoded.pcm.size)
+    private fun releaseAudioTrackLocked() {
+        val track = audioTrack
+        audioTrack = null
+        if (track != null) {
+            runCatching { track.pause() }
+            runCatching { track.flush() }
+            runCatching { track.stop() }
+            runCatching { track.release() }
+        }
+    }
+
+    private fun requestMediaAudioFocus() {
+        runCatching {
+            val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return@runCatching
+            if (audioFocusRequest == null) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(true)
+                    .setOnAudioFocusChangeListener { change ->
+                        val duck = change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+                        isDucked.set(duck)
+                        runCatching {
+                            audioTrack?.setVolume(if (duck) 0.25f else 1.0f)
+                        }
+                    }
+                    .build()
+                am.requestAudioFocus(req)
+                audioFocusRequest = req
+            }
+        }
+    }
+
+    private fun abandonMediaAudioFocus() {
+        runCatching {
+            val req = audioFocusRequest
+            audioFocusRequest = null
+            if (req != null) {
+                val am = getSystemService(AUDIO_SERVICE) as? AudioManager
+                am?.abandonAudioFocusRequest(req)
+            }
+        }
     }
 
     private fun shutdownAndStop() {
@@ -598,7 +883,9 @@ class ServerlessViewerService : Service() {
     }
 
     private fun cleanupResources() {
+        isRunning.set(false)
         mainHandler.removeCallbacksAndMessages(null)
+        abandonMediaAudioFocus()
         releaseBackgroundLocks()
         if (ViewerStreamBus.activeService === this) {
             ViewerStreamBus.activeService = null
@@ -611,13 +898,25 @@ class ServerlessViewerService : Service() {
         controlChannel = null
         runCatching { peerConnection?.close() }
         peerConnection = null
+
+        resetJitterBuffer()
         runCatching {
-            audioTrack?.stop()
-            audioTrack?.release()
+            audioTrack?.pause()
+            audioTrack?.flush()
         }
-        audioTrack = null
+        val t = playoutThread
+        playoutThread = null
+        if (t != null && t !== Thread.currentThread()) {
+            t.interrupt()
+            runCatching { t.join(800) }
+        }
+        synchronized(audioLock) {
+            releaseAudioTrackLocked()
+        }
         runCatching { peerConnectionFactory?.dispose() }
         peerConnectionFactory = null
+        runCatching { audioDeviceModule?.release() }
+        audioDeviceModule = null
     }
 
     @SuppressLint("WakelockTimeout")
@@ -700,5 +999,10 @@ class ServerlessViewerService : Service() {
         const val EXTRA_ICE_SERVERS_JSON = "ice_servers_json"
         private const val CHANNEL_ID = "syncjam_viewer_channel"
         private const val NOTIFICATION_ID = 4013
+        private const val TARGET_JITTER_FRAMES = 5 // ~100ms @ 20ms/frame
+        private const val MAX_JITTER_PACKETS = 14 // ~280ms cap
+        private const val MAX_PREBUFFER_WAIT_MS = 140L
+        private const val MAX_WAIT_FOR_MISSING_MS = 55L
+        private const val SILENCE_REBUFFER_MS = 350L
     }
 }

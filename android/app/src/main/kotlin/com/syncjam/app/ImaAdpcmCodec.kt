@@ -5,15 +5,22 @@ import java.nio.ByteOrder
 import kotlin.math.ceil
 
 /**
- * Pure-Kotlin 4:1 IMA ADPCM packet encoder/decoder matching web/adpcm.js byte-for-byte.
+ * Pure-Kotlin 4:1 IMA ADPCM packet encoder/decoder supporting both legacy ('SJ')
+ * and sequence-numbered ('S2') SyncJam audio frames, plus smooth packet-loss concealment.
  */
 object ImaAdpcmCodec {
+    private const val MAGIC_FIRST: Byte = 0x53 // 'S'
+    private const val MAGIC_SECOND_LEGACY: Byte = 0x4A // 'J'
+    private const val MAGIC_SECOND_SEQ: Byte = 0x32 // '2'
+
     data class DecodedPcm(
         val channels: Int,
         val sampleRate: Int,
         val frameCount: Int,
-        val pcm: ShortArray
+        val pcm: ShortArray,
+        val sequenceNumber: Int = -1
     )
+
     private val INDEX_TABLE = intArrayOf(
         -1, -1, -1, -1, 2, 4, 6, 8,
         -1, -1, -1, -1, 2, 4, 6, 8
@@ -35,21 +42,26 @@ object ImaAdpcmCodec {
         pcmInterleaved: ShortArray,
         sampleCount: Int,
         channels: Int = 2,
-        sampleRate: Int = 48000
+        sampleRate: Int = 48000,
+        sequenceNumber: Int? = null
     ): ByteArray {
         val frameCount = sampleCount / channels
-        val headerSize = 12 + channels * 4
+        val stateBase = if (sequenceNumber != null) 16 else 12
+        val headerSize = stateBase + channels * 4
         val totalNibbles = frameCount * channels
         val payloadBytes = ceil(totalNibbles / 2.0).toInt()
         val out = ByteArray(headerSize + payloadBytes)
         val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
 
-        out[0] = 0x53 // 'S'
-        out[1] = 0x4A // 'J'
+        out[0] = MAGIC_FIRST
+        out[1] = if (sequenceNumber != null) MAGIC_SECOND_SEQ else MAGIC_SECOND_LEGACY
         out[2] = channels.toByte()
         out[3] = 0
         buf.putInt(4, sampleRate)
         buf.putInt(8, frameCount)
+        if (sequenceNumber != null) {
+            buf.putInt(12, sequenceNumber)
+        }
 
         val predictors = IntArray(channels)
         val stepIndices = IntArray(channels)
@@ -58,7 +70,7 @@ object ImaAdpcmCodec {
             val initVal = if (frameCount > 0) pcmInterleaved[ch].toInt() else 0
             predictors[ch] = initVal
             stepIndices[ch] = 0
-            val base = 12 + ch * 4
+            val base = stateBase + ch * 4
             buf.putShort(base, initVal.coerceIn(-32768, 32767).toShort())
             out[base + 2] = 0
             out[base + 3] = 0
@@ -118,16 +130,24 @@ object ImaAdpcmCodec {
     }
 
     fun decodePacket(bytes: ByteArray): DecodedPcm? {
-        if (bytes.size < 16 || bytes[0] != 0x53.toByte() || bytes[1] != 0x4A.toByte()) {
-            return null
+        if (bytes.size < 16 || bytes[0] != MAGIC_FIRST) return null
+        val isSequenced = when (bytes[1]) {
+            MAGIC_SECOND_SEQ -> true
+            MAGIC_SECOND_LEGACY -> false
+            else -> return null
         }
+
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         val channels = bytes[2].toInt() and 0xFF
         if (channels < 1 || channels > 2) return null
 
         val sampleRate = buf.getInt(4)
         val frameCount = buf.getInt(8)
-        val headerSize = 12 + channels * 4
+        val stateBase = if (isSequenced) 16 else 12
+        val headerSize = stateBase + channels * 4
+        if (bytes.size < headerSize) return null
+
+        val seq = if (isSequenced) buf.getInt(12) else -1
         val requiredBytes = headerSize + ceil((frameCount * channels) / 2.0).toInt()
         if (sampleRate <= 0 || frameCount < 0 || bytes.size < requiredBytes) {
             return null
@@ -136,7 +156,7 @@ object ImaAdpcmCodec {
         val predictors = IntArray(channels)
         val stepIndices = IntArray(channels)
         for (ch in 0 until channels) {
-            val base = 12 + ch * 4
+            val base = stateBase + ch * 4
             predictors[ch] = buf.getShort(base).toInt()
             stepIndices[ch] = (bytes[base + 2].toInt() and 0xFF).coerceIn(0, 88)
         }
@@ -150,7 +170,7 @@ object ImaAdpcmCodec {
                 nibbleIdx += 1
 
                 var predictor = predictors[ch]
-                var index = stepIndices[ch]
+                val index = stepIndices[ch]
                 val step = STEP_TABLE[index]
 
                 var vpdiff = step shr 3
@@ -160,14 +180,46 @@ object ImaAdpcmCodec {
 
                 predictor += if ((nibble and 8) != 0) -vpdiff else vpdiff
                 predictor = predictor.coerceIn(-32768, 32767)
-                index = (index + INDEX_TABLE[nibble]).coerceIn(0, 88)
 
                 predictors[ch] = predictor
-                stepIndices[ch] = index
+                stepIndices[ch] = (index + INDEX_TABLE[nibble]).coerceIn(0, 88)
                 pcm[frame * channels + ch] = predictor.toShort()
             }
         }
 
-        return DecodedPcm(channels, sampleRate, frameCount, pcm)
+        return DecodedPcm(channels, sampleRate, frameCount, pcm, seq)
+    }
+
+    /**
+     * Generates a smoothly attenuated concealment frame from the last valid stereo/mono
+     * samples so lost cellular frames do not emit sharp click/modem discontinuities.
+     */
+    fun generateConcealmentPcm(
+        lastLeft: Short,
+        lastRight: Short,
+        channels: Int,
+        frameCount: Int,
+        consecutiveLosses: Int
+    ): ShortArray {
+        val ch = channels.coerceIn(1, 2)
+        val count = frameCount.coerceAtLeast(1)
+        val out = ShortArray(count * ch)
+        if (consecutiveLosses > 4) return out
+
+        var baseAtten = 1.0f
+        repeat(consecutiveLosses - 1) { baseAtten *= 0.45f }
+        var curL = lastLeft * baseAtten
+        var curR = lastRight * baseAtten
+        val perFrameStep = 0.994f
+
+        for (i in 0 until count) {
+            curL *= perFrameStep
+            out[i * ch] = curL.toInt().coerceIn(-32768, 32767).toShort()
+            if (ch == 2) {
+                curR *= perFrameStep
+                out[i * ch + 1] = curR.toInt().coerceIn(-32768, 32767).toShort()
+            }
+        }
+        return out
     }
 }

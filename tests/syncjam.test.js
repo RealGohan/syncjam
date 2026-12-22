@@ -143,6 +143,17 @@ test('IMA ADPCM codec round-trips stereo 48kHz audio accurately and rejects inva
   const avgDiff = totalAbsDiff / input.length;
   assert.ok(avgDiff < 250, `Expected low quantization error, got ${avgDiff}`);
   assert.equal(decodeImaAdpcmPacket(new Uint8Array([1, 2, 3])), null);
+
+  // Verify sequenced 'S2' packet format emitted by Android host decodes cleanly.
+  const seqPacket = new Uint8Array(encoded.length + 4);
+  seqPacket.set(encoded.subarray(0, 12), 0);
+  seqPacket[1] = 0x32;
+  new DataView(seqPacket.buffer).setUint32(12, 42, true);
+  seqPacket.set(encoded.subarray(12), 16);
+  const decodedSeq = decodeImaAdpcmPacket(seqPacket);
+  assert.ok(decodedSeq);
+  assert.equal(decodedSeq.frameCount, frameCount);
+  assert.deepEqual(decodedSeq.pcm, decoded.pcm);
 });
 
 test('Serverless WhatsApp GZIP+Base64 signal code stays compact and extracts cleanly from chat text', () => {
