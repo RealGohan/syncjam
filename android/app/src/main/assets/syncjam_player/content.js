@@ -258,6 +258,12 @@
       v.muted = false;
       v.volume = 1;
       v.play().catch(() => {});
+    } else if (cmd === 'resume_if_active') {
+      if (!userPaused && !v.ended && v.paused && v.currentSrc) {
+        v.muted = false;
+        v.volume = 1;
+        v.play().catch(() => {});
+      }
     } else if (cmd === 'toggle') {
       if (v.paused) {
         userPaused = false;

@@ -353,6 +353,17 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        if (HostStreamBus.currentState.active) {
+            hostPlayerWebView?.let { playerView ->
+                playerView.keepAliveInBackground = true
+                SyncJamGeckoEngine.detachView(playerView)
+            }
+            SyncJamGeckoEngine.reinforceBackgroundPlayback()
+        }
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -626,25 +637,30 @@ class MainActivity : AppCompatActivity() {
 
         if (!state.active) {
             hostInAppBrowseOpen = false
-            hostPlayerWebView?.keepAliveInBackground = false
+            hostPlayerWebView?.let { playerView ->
+                playerView.keepAliveInBackground = false
+                SyncJamGeckoEngine.detachView(playerView)
+            }
+            hostPlayerWebWrap.removeAllViews()
+            hostPlayerWebView = null
             hostInAppPlayerCard.visibility = View.GONE
         } else {
             val inAppActive = (state.activeQueueItem != null || hostInAppBrowseOpen) &&
                 SyncJamGeckoEngine.isAvailable()
-            hostPlayerWebView?.keepAliveInBackground = inAppActive
             if (inAppActive && activePanel != Panel.YT_ACCOUNT) {
+                if (hostInAppPlayerCard.visibility != View.VISIBLE) {
+                    hostInAppPlayerCard.visibility = View.VISIBLE
+                    applyHostPlayerSize()
+                }
                 val playerView = ensureHostPlayerView()
                 if (playerView != null) {
                     playerView.keepAliveInBackground = true
                     SyncJamGeckoEngine.attachView(playerView)
-                    if (hostInAppPlayerCard.visibility != View.VISIBLE) {
-                        hostInAppPlayerCard.visibility = View.VISIBLE
-                        applyHostPlayerSize()
-                    }
                 } else {
                     hostInAppPlayerCard.visibility = View.GONE
                 }
             } else {
+                hostPlayerWebView?.keepAliveInBackground = false
                 hostInAppPlayerCard.visibility = View.GONE
             }
         }

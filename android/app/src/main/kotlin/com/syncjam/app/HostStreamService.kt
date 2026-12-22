@@ -8,7 +8,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
@@ -241,6 +244,7 @@ class HostStreamService : Service() {
     private var autoCooldownUntilMs: Long = 0L
     @Volatile
     private var lastListenerLossAtMs: Long = 0L
+    private var screenStateReceiver: BroadcastReceiver? = null
 
     // Accessed strictly on mainHandler for predictable queue ordering
     private val upNextQueue = mutableListOf<SharedQueueItem>()
@@ -700,6 +704,7 @@ class HostStreamService : Service() {
         isStreaming.set(true)
         acquireBackgroundLocks()
         SyncJamGeckoEngine.init(applicationContext)
+        registerScreenStateReceiver()
         HostStreamBus.activeService = this
         val initialMode = AudioQualityMode.loadPreferred(applicationContext)
         val initialTier = AudioQualityTier.fromId(initialMode.id) ?: AudioQualityTier.HIGH
@@ -1569,6 +1574,7 @@ class HostStreamService : Service() {
         YtAccountBus.setServiceObserver(null)
         lastPlaylistsPayloadKey = ""
         lastPlaylistTracksPayloadKey = ""
+        unregisterScreenStateReceiver()
         SyncJamGeckoEngine.stopPlayback()
         releaseInAppMediaHold()
         releaseBackgroundLocks()
@@ -1735,6 +1741,36 @@ class HostStreamService : Service() {
             }
         }
         audioFocusRequest = null
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenStateReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (!isStreaming.get()) return
+                val action = intent?.action ?: return
+                if (action == Intent.ACTION_SCREEN_OFF || action == Intent.ACTION_SCREEN_ON) {
+                    SyncJamGeckoEngine.reinforceBackgroundPlayback()
+                    if (inAppNowPlaying.isPlaying || activeQueueItem != null) {
+                        activateInAppMediaHold(inAppNowPlaying)
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenStateReceiver = receiver
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        val receiver = screenStateReceiver ?: return
+        screenStateReceiver = null
+        runCatching { unregisterReceiver(receiver) }
     }
 
     private fun buildNotification(): Notification {

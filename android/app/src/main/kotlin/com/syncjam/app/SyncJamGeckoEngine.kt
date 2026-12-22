@@ -21,7 +21,7 @@ import org.mozilla.geckoview.WebExtensionController
 import java.lang.ref.WeakReference
 
 /**
- * Manages a singleton Mozilla GeckoRuntime + reusable GeckoSession with bundled uBlock Origin (.xpi)
+ * Manages a singleton Mozilla GeckoRuntime + self-healing GeckoSession with bundled uBlock Origin (.xpi)
  * and the built-in SyncJam player WebExtension for ad-free background YouTube Music playback.
  */
 object SyncJamGeckoEngine {
@@ -31,6 +31,7 @@ object SyncJamGeckoEngine {
     private const val BRIDGE_ID = "syncjam-player@syncjam.app"
     private const val BRIDGE_ASSET_URI = "resource://android/assets/syncjam_player/"
     private const val NATIVE_APP_ID = "syncjam"
+    private const val LOAD_WATCHDOG_MS = 11000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -57,6 +58,10 @@ object SyncJamGeckoEngine {
         private set
 
     private var pendingUrlToLoad: String? = null
+    private var currentTrackUrl: String? = null
+    private var trackLoadGen: Long = 0L
+    private var retriedCurrentLoad: Boolean = false
+    private var sessionDead: Boolean = false
     private var lastAttachedUrl: String = ""
     private var lastReportedTitle: String = ""
     private var lastReportedArtist: String = ""
@@ -83,27 +88,14 @@ object SyncJamGeckoEngine {
         } else {
             "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fmusic.youtube.com%2F"
         }
-        loadTrack(context, url)
+        loadTrack(context, url, watchdog = false)
     }
 
     fun pauseAndParkIfIdle() {
         if (HostStreamBus.currentState.active) return
         mainHandler.post {
             if (HostStreamBus.currentState.active) return@post
-            pendingUrlToLoad = null
-            sendPortCommand("pause")
-            activeGeckoMediaSession?.pause()
-            activeGeckoMediaSession = null
-            attachedView?.get()?.let { view ->
-                view.keepAliveInBackground = false
-                if (view.session != null) {
-                    runCatching { view.releaseSession() }
-                }
-            }
-            attachedView = null
-            session?.loadUri("about:blank")
-            session?.setActive(false)
-            session?.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+            closeAndResetSessionLocked()
         }
     }
 
@@ -135,12 +127,36 @@ object SyncJamGeckoEngine {
         YtAccountBus.update { it.copy(uBlockEnabled = enabled) }
         mainHandler.post {
             val rt = runtime ?: return@post
-            val ext = uBlockExtension ?: return@post
             val controller = rt.webExtensionController
-            if (enabled) {
-                controller.enable(ext, WebExtensionController.EnableSource.APP)
+            val ext = uBlockExtension
+            if (ext != null) {
+                val op = if (enabled) {
+                    controller.enable(ext, WebExtensionController.EnableSource.APP)
+                } else {
+                    controller.disable(ext, WebExtensionController.EnableSource.APP)
+                }
+                op.accept(
+                    { updated ->
+                        if (updated != null) {
+                            uBlockExtension = updated
+                        }
+                        uBlockReady = true
+                    },
+                    { err ->
+                        Log.w(TAG, "uBlock toggle warning", err)
+                        uBlockReady = true
+                    }
+                )
             } else {
-                controller.disable(ext, WebExtensionController.EnableSource.APP)
+                controller.list().accept(
+                    { existing ->
+                        val found = existing?.firstOrNull { it.id == UBLOCK_ID }
+                        if (found != null) {
+                            activateUBlock(controller, found)
+                        }
+                    },
+                    { _ -> }
+                )
             }
         }
     }
@@ -148,15 +164,18 @@ object SyncJamGeckoEngine {
     fun attachView(view: BackgroundAudioGeckoView) {
         if (engineUnavailable) return
         val currentSession = session
-        if (currentSession != null && attachedView?.get() === view && view.session === currentSession) {
+        if (currentSession != null && !sessionDead && currentSession.isOpen &&
+            attachedView?.get() === view && view.session === currentSession
+        ) {
+            mainHandler.post {
+                currentSession.setActive(true)
+                currentSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            }
             return
         }
         mainHandler.post {
             ensureInitializedOnMain(view.context.applicationContext)
             val s = session ?: return@post
-            if (attachedView?.get() === view && view.session === s) {
-                return@post
-            }
             runCatching {
                 val previousView = attachedView?.get()
                 if (previousView != null && previousView !== view && previousView.session === s) {
@@ -185,23 +204,47 @@ object SyncJamGeckoEngine {
             if (attachedView?.get() === view) {
                 attachedView = null
             }
-            // Keep GeckoSession active in background while a Host jam is running
             if (HostStreamBus.currentState.active) {
-                session?.setActive(true)
-                session?.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                reinforceBackgroundPlayback()
             }
         }
     }
 
-    fun loadTrack(context: Context, url: String) {
+    /**
+     * Re-asserts session activity and high process priority AFTER SurfaceView/Display
+     * teardown fires setActive(false) on screen lock or background transitions.
+     */
+    fun reinforceBackgroundPlayback() {
+        val checks = longArrayOf(0L, 200L, 700L)
+        for (delayMs in checks) {
+            mainHandler.postDelayed({
+                if (!HostStreamBus.currentState.active) return@postDelayed
+                val s = session ?: return@postDelayed
+                if (!s.isOpen || sessionDead) return@postDelayed
+                s.setActive(true)
+                s.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+                if (HostStreamBus.currentState.nowPlaying.isPlaying || lastReportedPlaying) {
+                    sendPortCommand("resume_if_active")
+                    activeGeckoMediaSession?.play()
+                }
+            }, delayMs)
+        }
+    }
+
+    fun loadTrack(context: Context, url: String, watchdog: Boolean = true) {
         val appContext = context.applicationContext
+        appContextRef = appContext
         mainHandler.post {
             ensureInitializedOnMain(appContext)
             val s = session
-            if (s == null) {
+            if (s == null || !s.isOpen || sessionDead) {
                 pendingUrlToLoad = url
+                currentTrackUrl = url
                 return@post
             }
+            val gen = ++trackLoadGen
+            currentTrackUrl = url
+            retriedCurrentLoad = !watchdog
             lastReportedTitle = ""
             lastReportedArtist = ""
             lastReportedPlaying = false
@@ -212,20 +255,57 @@ object SyncJamGeckoEngine {
             sendPortCommand("reset")
             s.setActive(true)
             s.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+
             if (uBlockReady) {
                 pendingUrlToLoad = null
                 s.loadUri(url)
             } else {
-                // Give uBlock Origin a brief window on first cold start before opening the stream URL
                 pendingUrlToLoad = url
                 mainHandler.postDelayed({
                     if (pendingUrlToLoad == url) {
                         pendingUrlToLoad = null
-                        session?.loadUri(url)
+                        val curSession = session
+                        if (curSession != null && curSession.isOpen) {
+                            curSession.loadUri(url)
+                        }
                     }
                 }, 1200L)
             }
+
+            if (watchdog) {
+                scheduleStuckLoadWatchdog(appContext, url, gen)
+            }
         }
+    }
+
+    private fun scheduleStuckLoadWatchdog(appContext: Context, url: String, gen: Long) {
+        mainHandler.postDelayed({
+            if (trackLoadGen != gen || retriedCurrentLoad) return@postDelayed
+            if (!HostStreamBus.currentState.active || currentTrackUrl != url) return@postDelayed
+            if (lastReportedPlaying || lastReportedPositionMs > 0L || lastReportedDurationMs > 0L) {
+                return@postDelayed
+            }
+            retriedCurrentLoad = true
+            Log.w(TAG, "Player stuck at 0:00 for $url — recreating GeckoSession and retrying")
+            recreateSessionAndReload(appContext, url)
+        }, LOAD_WATCHDOG_MS)
+    }
+
+    private fun recreateSessionAndReload(appContext: Context, url: String) {
+        val currentAttached = attachedView?.get()
+        closeAndResetSessionLocked()
+        ensureInitializedOnMain(appContext)
+        val fresh = session ?: return
+        if (currentAttached != null && HostStreamBus.currentState.active) {
+            runCatching {
+                currentAttached.keepAliveInBackground = true
+                currentAttached.setSession(fresh)
+                attachedView = WeakReference(currentAttached)
+            }
+        }
+        fresh.setActive(true)
+        fresh.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+        fresh.loadUri(url)
     }
 
     fun sendCommand(cmd: String) {
@@ -277,19 +357,41 @@ object SyncJamGeckoEngine {
 
     fun stopPlayback() {
         mainHandler.post {
-            pendingUrlToLoad = null
-            sendPortCommand("pause")
-            activeGeckoMediaSession?.pause()
-            activeGeckoMediaSession = null
-            lastReportedTitle = ""
-            lastReportedArtist = ""
-            lastReportedPlaying = false
-            lastReportedPositionMs = 0L
-            lastReportedDurationMs = 0L
-            lastAttachedUrl = ""
-            session?.loadUri("about:blank")
-            session?.setActive(false)
-            session?.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+            closeAndResetSessionLocked()
+        }
+    }
+
+    private fun closeAndResetSessionLocked() {
+        trackLoadGen += 1
+        pendingUrlToLoad = null
+        currentTrackUrl = null
+        retriedCurrentLoad = false
+        sendPortCommand("pause")
+        activeGeckoMediaSession?.pause()
+        activeGeckoMediaSession = null
+        activePort = null
+        lastReportedTitle = ""
+        lastReportedArtist = ""
+        lastReportedPlaying = false
+        lastReportedPositionMs = 0L
+        lastReportedDurationMs = 0L
+        lastAttachedUrl = ""
+        sessionDead = false
+
+        attachedView?.get()?.let { view ->
+            view.keepAliveInBackground = false
+            if (view.session != null) {
+                runCatching { view.releaseSession() }
+            }
+        }
+        attachedView = null
+
+        val oldSession = session
+        session = null
+        if (oldSession != null) {
+            runCatching { oldSession.loadUri("about:blank") }
+            runCatching { oldSession.setActive(false) }
+            runCatching { oldSession.close() }
         }
     }
 
@@ -320,7 +422,13 @@ object SyncJamGeckoEngine {
                 setupExtensions(rt)
             }
 
-            if (session == null) {
+            val existing = session
+            if (existing == null || !existing.isOpen || sessionDead) {
+                if (existing != null) {
+                    runCatching { existing.close() }
+                    session = null
+                }
+                sessionDead = false
                 val sessionSettings = GeckoSessionSettings.Builder()
                     .userAgentMode(GeckoSessionSettings.USER_AGENT_MODE_DESKTOP)
                     .suspendMediaWhenInactive(false)
@@ -334,6 +442,8 @@ object SyncJamGeckoEngine {
                 newSession.navigationDelegate = createNavigationDelegate()
                 newSession.historyDelegate = createHistoryDelegate()
                 newSession.mediaSessionDelegate = createMediaSessionDelegate()
+                newSession.contentDelegate = createContentDelegate()
+                newSession.progressDelegate = createProgressDelegate()
                 newSession.open(rt)
                 newSession.setActive(true)
                 newSession.setPriorityHint(GeckoSession.PRIORITY_HIGH)
@@ -443,18 +553,32 @@ object SyncJamGeckoEngine {
 
     private fun activateUBlock(controller: WebExtensionController, ext: WebExtension) {
         uBlockExtension = ext
-        if (uBlockEnabledPref) {
+        val op = if (uBlockEnabledPref) {
             controller.enable(ext, WebExtensionController.EnableSource.APP)
         } else {
             controller.disable(ext, WebExtensionController.EnableSource.APP)
         }
-        controller.setAllowedInPrivateBrowsing(ext, true)
+        op.accept(
+            { updated ->
+                if (updated != null) uBlockExtension = updated
+                finishUBlockInit(controller)
+            },
+            { _ ->
+                finishUBlockInit(controller)
+            }
+        )
+    }
+
+    private fun finishUBlockInit(controller: WebExtensionController) {
+        uBlockExtension?.let { ext ->
+            runCatching { controller.setAllowedInPrivateBrowsing(ext, true) }
+        }
         uBlockReady = true
         engineError = null
         val pending = pendingUrlToLoad
         if (pending != null) {
             pendingUrlToLoad = null
-            session?.loadUri(pending)
+            session?.takeIf { it.isOpen }?.loadUri(pending)
         }
     }
 
@@ -465,7 +589,7 @@ object SyncJamGeckoEngine {
         val pending = pendingUrlToLoad
         if (pending != null) {
             pendingUrlToLoad = null
-            session?.loadUri(pending)
+            session?.takeIf { it.isOpen }?.loadUri(pending)
         }
     }
 
@@ -533,6 +657,57 @@ object SyncJamGeckoEngine {
             "track_ended" -> {
                 val hasPageNext = json.optBoolean("hasPageNext", false)
                 HostStreamBus.notifyInAppTrackEnded(hasPageNext)
+            }
+        }
+    }
+
+    private fun createContentDelegate(): GeckoSession.ContentDelegate {
+        return object : GeckoSession.ContentDelegate {
+            override fun onCrash(session: GeckoSession) {
+                Log.w(TAG, "Gecko content process crashed — recovering session")
+                handleDeadSession(session)
+            }
+
+            override fun onKill(session: GeckoSession) {
+                Log.w(TAG, "Gecko content process killed by OS — recovering session")
+                handleDeadSession(session)
+            }
+        }
+    }
+
+    private fun handleDeadSession(deadSession: GeckoSession) {
+        mainHandler.post {
+            if (session !== deadSession) return@post
+            sessionDead = true
+            val urlToResume = currentTrackUrl
+            val ctx = appContextRef
+            if (ctx != null && HostStreamBus.currentState.active && !urlToResume.isNullOrBlank()) {
+                recreateSessionAndReload(ctx, urlToResume)
+            } else {
+                closeAndResetSessionLocked()
+            }
+        }
+    }
+
+    private fun createProgressDelegate(): GeckoSession.ProgressDelegate {
+        return object : GeckoSession.ProgressDelegate {
+            override fun onPageStop(session: GeckoSession, success: Boolean) {
+                if (!HostStreamBus.currentState.active) return
+                val isWatch = currentTrackUrl?.startsWith("https://music.youtube.com/watch") == true ||
+                    lastAttachedUrl.startsWith("https://music.youtube.com/watch")
+                if (success) {
+                    if (isWatch) {
+                        sendPortCommand("resume_if_active")
+                        activeGeckoMediaSession?.play()
+                    }
+                } else {
+                    val url = currentTrackUrl
+                    val ctx = appContextRef
+                    if (ctx != null && !url.isNullOrBlank() && url != "about:blank" && !retriedCurrentLoad) {
+                        retriedCurrentLoad = true
+                        recreateSessionAndReload(ctx, url)
+                    }
+                }
             }
         }
     }

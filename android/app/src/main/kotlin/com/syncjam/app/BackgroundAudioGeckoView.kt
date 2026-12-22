@@ -8,7 +8,7 @@ import org.mozilla.geckoview.GeckoView
 
 /**
  * GeckoView subclass that preserves active priority during background/screen-off jam sessions
- * so Mozilla GeckoView continues streaming YouTube Music audio seamlessly with uBlock Origin.
+ * and reinforces session wakefulness after Android tears down window surfaces on screen off.
  */
 class BackgroundAudioGeckoView @JvmOverloads constructor(
     context: Context,
@@ -23,8 +23,25 @@ class BackgroundAudioGeckoView @JvmOverloads constructor(
             super.onWindowVisibilityChanged(View.VISIBLE)
             session?.setActive(true)
             session?.setPriorityHint(GeckoSession.PRIORITY_HIGH)
+            SyncJamGeckoEngine.reinforceBackgroundPlayback()
         } else {
             super.onWindowVisibilityChanged(visibility)
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        if (keepAliveInBackground && (visibility == View.GONE || visibility == View.INVISIBLE)) {
+            super.onVisibilityChanged(changedView, View.VISIBLE)
+            SyncJamGeckoEngine.reinforceBackgroundPlayback()
+        } else {
+            super.onVisibilityChanged(changedView, visibility)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        if (keepAliveInBackground) {
+            SyncJamGeckoEngine.reinforceBackgroundPlayback()
         }
     }
 }

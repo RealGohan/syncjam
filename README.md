@@ -52,14 +52,14 @@ Install the same `SyncJam` APK (`arm64-v8a`, Android 8.0+ / Hosting requires And
 
 ---
 
-## Recent Changes (`v1.5.5`)
+## Recent Changes (`v1.5.6`)
 
-- **Low-Bandwidth 4G Mode & Adaptive Auto Quality:**
-  - Added an **Audio Quality / Bandwidth** switcher (`Audio: ...`) on both Host and Friend **Now Playing** cards with manual tiers (**Low — Bad 4G `16 kHz Mono ~75 kbps`**, **Balanced `24 kHz Stereo ~200 kbps`**, **High `48 kHz Stereo ~400 kbps`**) and **Auto** mode.
-  - Manual choices lock your preferred bitrate immediately, persist across jams, and can be switched live by either Host or Friend; **Auto** mode monitors WebRTC send backpressure + listener packet-loss reports (`net_health`) to step down during 4G lag and recover cautiously when clear.
-  - Downsamples captured `48 kHz` stereo audio cleanly via boxcar averaging (`ImaAdpcmCodec.downsample48kStereo`) and cuts packet rate (`25 pps` / `40 ms` frames on Medium/Low) with dynamic time-based jitter buffering (`200 ms` target prebuffer in Low 4G mode).
+- **Screen-Off Playback & Stuck-`0:00` Self-Healing (`SyncJamGeckoEngine.kt`, `BackgroundAudioGeckoView.kt`, `HostStreamService.kt`, `MainActivity.kt`):**
+  - Prevented screen lock (`onSurfaceDestroyed` -> `GeckoSession.setActive(false)`) from halting background music: `MainActivity.onStop()` cleanly detaches the surface view and `HostStreamService` listens to `Intent.ACTION_SCREEN_OFF` / `ON` to reinforce `session.setActive(true)`, `PRIORITY_HIGH`, and automatic playback resume (`resume_if_active`).
+  - Added `ContentDelegate` (`onCrash`/`onKill`) + `ProgressDelegate` + a `11s` stuck-load watchdog so killed content processes or stalled `0:00` tracks recover cleanly with a fresh `GeckoSession`.
+  - Fixed `stopPlayback()` / `pauseAndParkIfIdle()` and `setUBlockEnabled()` so closing an idle `GeckoSession` or toggling **uBlock Origin** on/off updates the active `WebExtension` cleanly without leaving stale `about:blank` sessions on rejoin.
 
-### Earlier in `v1.5.4` & `v1.5.3`
+### Earlier in `v1.5.5` – `v1.5.2`
 
 - **Fixed `AudioTrack` Pointer Crash on Android 16 (`v1.5.3`):** Synchronized `AudioTrack` lifecycle & writes, guaranteed ordered teardown before `release()`, added `STATE_INITIALIZED` checks and automatic recovery on Bluetooth route switches (`Nothing A001T` / Android 16), sequenced `'S2'` ADPCM framing + packet-loss concealment, and `USAGE_MEDIA` `JavaAudioDeviceModule` configuration.
 - **Native InnerTube Playlist Sync & Fast Startup (`v1.5.2`):** Moved playlist/track calls into Kotlin `OkHttpClient` (fixing `HTTP 403`), removed eager background browser startup, auto-closed login, and added Studio-Dark adaptive app icons.
