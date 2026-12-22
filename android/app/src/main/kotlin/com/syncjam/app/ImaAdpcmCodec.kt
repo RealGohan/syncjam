@@ -1,12 +1,91 @@
 package com.syncjam.app
 
+import android.content.Context
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.ceil
 
+enum class AudioQualityTier(
+    val id: String,
+    val label: String,
+    val sampleRate: Int,
+    val channels: Int,
+    val captureReadsPerPacket: Int,
+    val targetPrebufferMs: Long,
+    val missingWaitMs: Long
+) {
+    HIGH(
+        id = "high",
+        label = "High",
+        sampleRate = 48000,
+        channels = 2,
+        captureReadsPerPacket = 1,
+        targetPrebufferMs = 140L,
+        missingWaitMs = 95L
+    ),
+    MEDIUM(
+        id = "medium",
+        label = "Medium",
+        sampleRate = 24000,
+        channels = 2,
+        captureReadsPerPacket = 2,
+        targetPrebufferMs = 160L,
+        missingWaitMs = 115L
+    ),
+    LOW(
+        id = "low",
+        label = "Low 4G",
+        sampleRate = 16000,
+        channels = 1,
+        captureReadsPerPacket = 2,
+        targetPrebufferMs = 200L,
+        missingWaitMs = 140L
+    );
+
+    companion object {
+        fun fromId(id: String?): AudioQualityTier? =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) }
+
+        fun inferFromStream(sampleRate: Int, channels: Int): AudioQualityTier = when {
+            sampleRate <= 18000 || channels == 1 -> LOW
+            sampleRate <= 28000 -> MEDIUM
+            else -> HIGH
+        }
+    }
+}
+
+enum class AudioQualityMode(
+    val id: String,
+    val shortLabel: String,
+    val menuLabel: String
+) {
+    LOW("low", "Low 4G", "Low — Bad 4G / Weak Internet (16k Mono • ~75 kbps)"),
+    MEDIUM("medium", "Medium", "Balanced — Standard 4G (24k Stereo • ~200 kbps)"),
+    HIGH("high", "High", "High — Wi-Fi / 5G (48k Stereo • ~400 kbps)"),
+    AUTO("auto", "Auto", "Auto — Adjusts automatically to internet speed");
+
+    companion object {
+        private const val PREFS_NAME = "syncjam_prefs"
+        private const val KEY_AUDIO_QUALITY_MODE = "audio_quality_mode"
+
+        fun fromId(id: String?): AudioQualityMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: AUTO
+
+        fun loadPreferred(context: Context): AudioQualityMode {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return fromId(prefs.getString(KEY_AUDIO_QUALITY_MODE, AUTO.id))
+        }
+
+        fun savePreferred(context: Context, mode: AudioQualityMode) {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit().putString(KEY_AUDIO_QUALITY_MODE, mode.id).apply()
+        }
+    }
+}
+
 /**
- * Pure-Kotlin 4:1 IMA ADPCM packet encoder/decoder supporting both legacy ('SJ')
- * and sequence-numbered ('S2') SyncJam audio frames, plus smooth packet-loss concealment.
+ * Pure-Kotlin 4:1 IMA ADPCM packet encoder/decoder supporting legacy ('SJ') and
+ * sequenced ('S2') frames, anti-aliased 48kHz downsampling, and packet-loss concealment.
  */
 object ImaAdpcmCodec {
     private const val MAGIC_FIRST: Byte = 0x53 // 'S'
@@ -37,6 +116,46 @@ object ImaAdpcmCodec {
         5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
         15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
     )
+
+    /**
+     * Converts captured 48 kHz interleaved stereo PCM into the target quality tier using
+     * boxcar anti-alias averaging to avoid high-frequency folding artifacts.
+     */
+    fun downsample48kStereo(
+        src: ShortArray,
+        sampleCount: Int,
+        tier: AudioQualityTier
+    ): ShortArray {
+        val validCount = sampleCount - (sampleCount % 2)
+        val srcFrames = validCount / 2
+        if (srcFrames <= 0) return ShortArray(0)
+
+        return when (tier) {
+            AudioQualityTier.HIGH -> src.copyOf(validCount)
+            AudioQualityTier.MEDIUM -> {
+                val outFrames = srcFrames / 2
+                val out = ShortArray(outFrames * 2)
+                for (f in 0 until outFrames) {
+                    val base = f * 4
+                    out[f * 2] = ((src[base].toInt() + src[base + 2].toInt()) / 2).toShort()
+                    out[f * 2 + 1] = ((src[base + 1].toInt() + src[base + 3].toInt()) / 2).toShort()
+                }
+                out
+            }
+            AudioQualityTier.LOW -> {
+                val outFrames = srcFrames / 3
+                val out = ShortArray(outFrames)
+                for (f in 0 until outFrames) {
+                    val base = f * 6
+                    val sum = src[base].toInt() + src[base + 1].toInt() +
+                        src[base + 2].toInt() + src[base + 3].toInt() +
+                        src[base + 4].toInt() + src[base + 5].toInt()
+                    out[f] = (sum / 6).coerceIn(-32768, 32767).toShort()
+                }
+                out
+            }
+        }
+    }
 
     fun encodePacket(
         pcmInterleaved: ShortArray,

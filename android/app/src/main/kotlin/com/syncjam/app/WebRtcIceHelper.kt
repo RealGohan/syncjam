@@ -65,13 +65,13 @@ object WebRtcIceHelper {
     }
 
     /**
-     * Creates an unordered DataChannel with a 150ms retransmit window so lost 5G packets
+     * Creates an unordered DataChannel with a 180ms retransmit window so lost 4G/5G packets
      * recover cleanly over typical mobile RTT without stalling newer audio frames.
      */
     fun createAudioDataChannel(peerConn: PeerConnection): DataChannel? {
         val dcInit = DataChannel.Init().apply {
             ordered = false
-            maxRetransmitTimeMs = 150
+            maxRetransmitTimeMs = 180
         }
         return peerConn.createDataChannel("audio-pcm", dcInit)
     }

@@ -34,6 +34,7 @@ import org.webrtc.audio.AudioDeviceModule
 import java.nio.ByteBuffer
 import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 object ViewerStreamBus {
     data class UiState(
@@ -55,6 +56,8 @@ object ViewerStreamBus {
         val selectedPlaylistTitle: String = "",
         val selectedPlaylistTracks: List<PlaylistTrackItem> = emptyList(),
         val playlistError: String? = null,
+        val audioQualityMode: String = AudioQualityMode.AUTO.id,
+        val activeAudioTier: String = AudioQualityTier.HIGH.id,
         val notice: String? = null,
         val error: String? = null
     )
@@ -203,6 +206,13 @@ object ViewerStreamBus {
             put("index", index)
         })
     }
+
+    fun setAudioQualityMode(mode: AudioQualityMode) {
+        activeService?.sendControlCommand(JSONObject().apply {
+            put("type", "set_audio_quality")
+            put("mode", mode.id)
+        })
+    }
 }
 
 class ServerlessViewerService : Service() {
@@ -220,6 +230,7 @@ class ServerlessViewerService : Service() {
     private val isMuted = AtomicBoolean(false)
     private val isDucked = AtomicBoolean(false)
     private val isRunning = AtomicBoolean(false)
+    private val networkLossCount = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val audioLock = Any()
@@ -228,6 +239,11 @@ class ServerlessViewerService : Service() {
     private var playoutThread: Thread? = null
     private var legacyPacketSeq = 0
     private var expectedNextSeq: Int? = null
+    private var queuedDurationMs: Long = 0L
+    private var queuedSampleRate: Int = 48000
+    private var queuedChannels: Int = 2
+    @Volatile
+    private var activeTier: AudioQualityTier = AudioQualityTier.HIGH
     private var isPrebuffering = true
     private var prebufferStartMs = 0L
     private var missingWaitStartMs = 0L
@@ -320,6 +336,7 @@ class ServerlessViewerService : Service() {
         acquireBackgroundLocks()
         requestMediaAudioFocus()
         startPlayoutThread()
+        scheduleHealthReport()
         ViewerStreamBus.activeService = this
 
         val (factory, adm) = WebRtcIceHelper.createMediaPeerConnectionFactory(applicationContext)
@@ -552,6 +569,13 @@ class ServerlessViewerService : Service() {
                     }
                 }
             }
+            "audio_quality" -> {
+                val modeId = msg.optString("mode", AudioQualityMode.AUTO.id)
+                val tierId = msg.optString("tier", AudioQualityTier.HIGH.id)
+                ViewerStreamBus.update {
+                    it.copy(audioQualityMode = modeId, activeAudioTier = tierId)
+                }
+            }
             "notice" -> {
                 val text = msg.optString("text")
                 if (text.isNotBlank()) {
@@ -571,7 +595,30 @@ class ServerlessViewerService : Service() {
         )
     }
 
+    private fun scheduleHealthReport() {
+        mainHandler.postDelayed(object : Runnable {
+            override fun run() {
+                if (!isRunning.get()) return
+                val losses = networkLossCount.getAndSet(0)
+                val dc = controlChannel
+                if (dc != null && dc.state() == DataChannel.State.OPEN) {
+                    val payload = JSONObject().apply {
+                        put("type", "net_health")
+                        put("losses", losses)
+                    }.toString().toByteArray(Charsets.UTF_8)
+                    val direct = ByteBuffer.allocateDirect(payload.size).apply {
+                        put(payload)
+                        flip()
+                    }
+                    runCatching { dc.send(DataChannel.Buffer(direct, false)) }
+                }
+                mainHandler.postDelayed(this, 2000L)
+            }
+        }, 2000L)
+    }
+
     private fun startPlayoutThread() {
+        networkLossCount.set(0)
         isRunning.set(true)
         resetJitterBuffer()
         playoutThread = Thread {
@@ -590,6 +637,7 @@ class ServerlessViewerService : Service() {
     private fun resetJitterBuffer() {
         synchronized(jitterLock) {
             jitterQueue.clear()
+            queuedDurationMs = 0L
             expectedNextSeq = null
             isPrebuffering = true
             prebufferStartMs = 0L
@@ -598,6 +646,10 @@ class ServerlessViewerService : Service() {
             jitterLock.notifyAll()
         }
         pauseAndFlushAudioTrack()
+    }
+
+    private fun packetDurationMs(pkt: ImaAdpcmCodec.DecodedPcm): Long {
+        return maxOf(10L, (pkt.frameCount * 1000L) / pkt.sampleRate.coerceAtLeast(8000))
     }
 
     private fun enqueueAudioPacket(packet: ByteArray) {
@@ -609,7 +661,18 @@ class ServerlessViewerService : Service() {
             val now = SystemClock.elapsedRealtime()
             val seq = if (decoded.sequenceNumber >= 0) decoded.sequenceNumber else legacyPacketSeq++
 
-            if (expectedNextSeq == null) {
+            if (queuedSampleRate != decoded.sampleRate || queuedChannels != decoded.channels) {
+                queuedSampleRate = decoded.sampleRate
+                queuedChannels = decoded.channels
+                activeTier = AudioQualityTier.inferFromStream(decoded.sampleRate, decoded.channels)
+                jitterQueue.clear()
+                queuedDurationMs = 0L
+                expectedNextSeq = seq
+                isPrebuffering = true
+                prebufferStartMs = now
+                missingWaitStartMs = 0L
+                consecutiveConcealFrames = 0
+            } else if (expectedNextSeq == null) {
                 expectedNextSeq = seq
                 isPrebuffering = true
                 prebufferStartMs = now
@@ -620,9 +683,15 @@ class ServerlessViewerService : Service() {
                 return
             }
 
-            jitterQueue[seq] = decoded
-            while (jitterQueue.size > MAX_JITTER_PACKETS) {
-                jitterQueue.pollFirstEntry()
+            val prev = jitterQueue.put(seq, decoded)
+            if (prev == null) {
+                queuedDurationMs += packetDurationMs(decoded)
+            }
+            while (queuedDurationMs > MAX_JITTER_MS && jitterQueue.size > 1) {
+                val dropped = jitterQueue.pollFirstEntry()
+                if (dropped != null) {
+                    queuedDurationMs = maxOf(0L, queuedDurationMs - packetDurationMs(dropped.value))
+                }
                 if (jitterQueue.isNotEmpty()) {
                     expectedNextSeq = jitterQueue.firstKey()
                 }
@@ -635,7 +704,7 @@ class ServerlessViewerService : Service() {
     private fun runPlayoutLoop() {
         var playoutTargetMs = 0L
         var trackNeedsPlayAfterPrefill = false
-        var prefillFramesWritten = 0
+        var prefillDurationMs = 0L
 
         while (isRunning.get() && !Thread.currentThread().isInterrupted) {
             var frameToPlay: ImaAdpcmCodec.DecodedPcm? = null
@@ -643,6 +712,7 @@ class ServerlessViewerService : Service() {
             var shouldPauseForGap = false
             var cSampleRate = lastSampleRate
             var cChannels = lastChannels
+            val tierSnapshot = activeTier
 
             synchronized(jitterLock) {
                 if (!isRunning.get()) return
@@ -655,7 +725,7 @@ class ServerlessViewerService : Service() {
                 val now = SystemClock.elapsedRealtime()
                 if (isPrebuffering) {
                     val waitElapsed = if (prebufferStartMs > 0L) now - prebufferStartMs else 0L
-                    val ready = jitterQueue.size >= TARGET_JITTER_FRAMES ||
+                    val ready = queuedDurationMs >= tierSnapshot.targetPrebufferMs ||
                         (jitterQueue.isNotEmpty() && waitElapsed >= MAX_PREBUFFER_WAIT_MS)
                     if (!ready) {
                         if (jitterQueue.isEmpty()) {
@@ -670,7 +740,7 @@ class ServerlessViewerService : Service() {
                     consecutiveConcealFrames = 0
                     playoutTargetMs = now
                     trackNeedsPlayAfterPrefill = true
-                    prefillFramesWritten = 0
+                    prefillDurationMs = 0L
                 }
 
                 if (jitterQueue.isEmpty()) {
@@ -704,6 +774,7 @@ class ServerlessViewerService : Service() {
                         val entry = jitterQueue.pollFirstEntry()
                         if (entry != null) {
                             frameToPlay = entry.value
+                            queuedDurationMs = maxOf(0L, queuedDurationMs - packetDurationMs(entry.value))
                             expectedNextSeq = entry.key + 1
                             missingWaitStartMs = 0L
                             consecutiveConcealFrames = 0
@@ -714,8 +785,8 @@ class ServerlessViewerService : Service() {
                         }
                         val waitedMs = now - missingWaitStartMs
                         val trackLeadHealthy = (playoutTargetMs - now) >= 40L
-                        if (jitterQueue.size < TARGET_JITTER_FRAMES + 2 &&
-                            (waitedMs < MAX_WAIT_FOR_MISSING_MS || trackLeadHealthy)
+                        if (queuedDurationMs < tierSnapshot.targetPrebufferMs + 40L &&
+                            (waitedMs < tierSnapshot.missingWaitMs || trackLeadHealthy)
                         ) {
                             jitterLock.wait(10L)
                             return@synchronized
@@ -723,6 +794,7 @@ class ServerlessViewerService : Service() {
                         expectedNextSeq = targetSeq + 1
                         missingWaitStartMs = 0L
                         consecutiveConcealFrames += 1
+                        networkLossCount.incrementAndGet()
                         cSampleRate = lastSampleRate
                         cChannels = lastChannels
                         concealmentPcm = ImaAdpcmCodec.generateConcealmentPcm(
@@ -762,9 +834,10 @@ class ServerlessViewerService : Service() {
                     lastSampleLeft = pkt.pcm[lastIdx]
                     lastSampleRight = if (ch == 2) pkt.pcm[lastIdx + 1] else pkt.pcm[lastIdx]
                 }
+                val frameDurMs = packetDurationMs(pkt)
                 val startNow = if (trackNeedsPlayAfterPrefill) {
-                    prefillFramesWritten += 1
-                    val preloadedEnough = prefillFramesWritten >= PREFILL_AUDIO_TRACK_FRAMES ||
+                    prefillDurationMs += frameDurMs
+                    val preloadedEnough = prefillDurationMs >= PREFILL_AUDIO_TRACK_MS ||
                         synchronized(jitterLock) { jitterQueue.isEmpty() }
                     if (preloadedEnough) {
                         trackNeedsPlayAfterPrefill = false
@@ -776,7 +849,6 @@ class ServerlessViewerService : Service() {
                     true
                 }
                 writePcmSafely(pkt.pcm, pkt.sampleRate, ch, startPlayback = startNow)
-                val frameDurMs = maxOf(10L, (pkt.frameCount * 1000L) / pkt.sampleRate.coerceAtLeast(8000))
                 playoutTargetMs += frameDurMs
             } else if (concealmentPcm != null) {
                 val pcm = concealmentPcm!!
@@ -1092,12 +1164,10 @@ class ServerlessViewerService : Service() {
         const val EXTRA_ICE_SERVERS_JSON = "ice_servers_json"
         private const val CHANNEL_ID = "syncjam_viewer_channel"
         private const val NOTIFICATION_ID = 4013
-        private const val TARGET_JITTER_FRAMES = 7 // ~140ms @ 20ms/frame
-        private const val MAX_JITTER_PACKETS = 20 // ~400ms cap
-        private const val MAX_PREBUFFER_WAIT_MS = 180L
-        private const val MAX_WAIT_FOR_MISSING_MS = 95L
-        private const val SILENCE_REBUFFER_MS = 400L
-        private const val PREFILL_AUDIO_TRACK_FRAMES = 4
+        private const val MAX_JITTER_MS = 480L
+        private const val MAX_PREBUFFER_WAIT_MS = 220L
+        private const val SILENCE_REBUFFER_MS = 450L
+        private const val PREFILL_AUDIO_TRACK_MS = 80L
         private const val TARGET_AUDIO_TRACK_LEAD_MS = 90L
         private const val MAX_PLAYOUT_LEAD_MS = 115L
     }

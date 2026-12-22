@@ -13,7 +13,8 @@ Listen to YouTube Music together across Android phones with **zero central serve
 - **Strict App-Only Audio Capture (Private Screen & Apps):** Captures `48 kHz` stereo internal audio compressed 4:1 via `ImaAdpcmCodec` over WebRTC DataChannels, locked strictly to SyncJam's own UID (`AudioPlaybackCaptureConfiguration.Builder.addMatchingUid(Process.myUid())`). Screen video is never transmitted, and other apps on the host phone (Instagram Reels, WhatsApp voice notes, notifications, games) stay completely silent to listeners.
 - **Built-In GeckoView (Firefox) Player + Optional uBlock Origin:** Embeds Mozilla GeckoView (`arm64-v8a`) with the official **uBlock Origin (`1.78.0`)** extension (toggleable on/off if you have YouTube Premium) and background-play visibility spoofing so queued YouTube Music songs keep playing ad-free even when your screen is off.
 - **Native YouTube Music Account & Shared Playlists (`v1.5.2`):** Optionally sign into Google once from Home (or Host Jam): SyncJam saves your session cleanly, auto-closes the sign-in sheet, and fetches your playlists natively via Kotlin `OkHttpClient` (no browser UI exposed). Connected **Friends** also see the Host's synced playlist chips and can pick tracks, **Play All**, or **+ Queue All** right from their phone.
-- **Shared Queue & Real-Time SeekBar Sync:** Both Host and connected Friends can:
+- **Shared Queue, Adaptive Audio Bandwidth & Real-Time SeekBar Sync:** Both Host and connected Friends can:
+  - Switch live audio bandwidth (**Low 4G** `16 kHz Mono ~75 kbps`, **Medium** `24 kHz Stereo ~200 kbps`, **High** `48 kHz Stereo ~400 kbps`, or **Auto** adaptive mode) directly from the **Audio** chip inside **Now Playing** — manual selections lock immediately and persist across jams.
   - Search songs by name or paste YouTube / YouTube Music links (**Play Now** or **+ Add to Queue**) without any YouTube API key.
   - Pick songs directly from synced **Host Playlists** or open **YT Music Home** inside the host player.
   - Control **Play / Pause**, **Previous / Next**, scrub the live **SeekBar** in real time, or jump **`-10s` / `+10s`** together.
@@ -51,14 +52,14 @@ Install the same `SyncJam` APK (`arm64-v8a`, Android 8.0+ / Hosting requires And
 
 ---
 
-## Recent Changes (`v1.5.4`)
+## Recent Changes (`v1.5.5`)
 
-- **Between-Song Transition & Pacing Polish:**
-  - Added paced jitter-buffer playout (`TARGET_JITTER_FRAMES = 7` / `~140 ms` prebuffer, prefilling `4` frames into `AudioTrack` before `play()`, holding `AudioTrack` lead at `~90–115 ms` so queued frames remain in `jitterQueue` for reordering).
-  - Gracefully ramps down and pauses/flushes `AudioTrack` across silent gaps instead of letting Bluetooth A2DP hit hardware underruns while prebuffering the next track.
-  - Added a `6 ms` soft fade-in ramp when resuming from silence in `HostStreamService`, widened PR-SCTP audio recovery (`maxRetransmitTimeMs = 150`) and congestion buffer (`262144` bytes), and expanded listener `AudioTrack` ring buffer to `>= 320 ms`.
+- **Low-Bandwidth 4G Mode & Adaptive Auto Quality:**
+  - Added an **Audio Quality / Bandwidth** switcher (`Audio: ...`) on both Host and Friend **Now Playing** cards with manual tiers (**Low — Bad 4G `16 kHz Mono ~75 kbps`**, **Balanced `24 kHz Stereo ~200 kbps`**, **High `48 kHz Stereo ~400 kbps`**) and **Auto** mode.
+  - Manual choices lock your preferred bitrate immediately, persist across jams, and can be switched live by either Host or Friend; **Auto** mode monitors WebRTC send backpressure + listener packet-loss reports (`net_health`) to step down during 4G lag and recover cautiously when clear.
+  - Downsamples captured `48 kHz` stereo audio cleanly via boxcar averaging (`ImaAdpcmCodec.downsample48kStereo`) and cuts packet rate (`25 pps` / `40 ms` frames on Medium/Low) with dynamic time-based jitter buffering (`200 ms` target prebuffer in Low 4G mode).
 
-### Earlier in `v1.5.3` & `v1.5.2`
+### Earlier in `v1.5.4` & `v1.5.3`
 
 - **Fixed `AudioTrack` Pointer Crash on Android 16 (`v1.5.3`):** Synchronized `AudioTrack` lifecycle & writes, guaranteed ordered teardown before `release()`, added `STATE_INITIALIZED` checks and automatic recovery on Bluetooth route switches (`Nothing A001T` / Android 16), sequenced `'S2'` ADPCM framing + packet-loss concealment, and `USAGE_MEDIA` `JavaAudioDeviceModule` configuration.
 - **Native InnerTube Playlist Sync & Fast Startup (`v1.5.2`):** Moved playlist/track calls into Kotlin `OkHttpClient` (fixing `HTTP 403`), removed eager background browser startup, auto-closed login, and added Studio-Dark adaptive app icons.

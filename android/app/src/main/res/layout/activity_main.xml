@@ -719,6 +719,18 @@
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
                             android:text="NOW PLAYING" />
+
+                        <Button
+                            android:id="@+id/hostQualityBtn"
+                            style="@style/SyncJamButtonReset"
+                            android:layout_width="wrap_content"
+                            android:layout_height="30dp"
+                            android:background="@drawable/bg_pill_status"
+                            android:paddingHorizontal="12dp"
+                            android:text="Audio: Auto"
+                            android:textColor="@color/text_primary"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
                     </LinearLayout>
 
                     <LinearLayout
@@ -1529,11 +1541,31 @@
                     android:orientation="vertical"
                     android:padding="18dp">
 
-                    <TextView
-                        style="@style/SyncJamSectionEyebrow"
-                        android:layout_width="wrap_content"
+                    <LinearLayout
+                        android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="NOW PLAYING" />
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            style="@style/SyncJamSectionEyebrow"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="NOW PLAYING" />
+
+                        <Button
+                            android:id="@+id/viewerQualityBtn"
+                            style="@style/SyncJamButtonReset"
+                            android:layout_width="wrap_content"
+                            android:layout_height="30dp"
+                            android:background="@drawable/bg_pill_status"
+                            android:paddingHorizontal="12dp"
+                            android:text="Audio: Auto"
+                            android:textColor="@color/text_primary"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
 
                     <LinearLayout
                         android:layout_width="match_parent"

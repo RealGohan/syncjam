@@ -114,6 +114,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hostAnswerInput: EditText
     private lateinit var hostConnectAnswerBtn: Button
     private lateinit var hostNewInviteBtn: Button
+    private lateinit var hostQualityBtn: Button
     private lateinit var hostNowPlayingTitle: TextView
     private lateinit var hostNowPlayingSub: TextView
     private lateinit var hostSeekBar: SeekBar
@@ -147,6 +148,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var viewerToggleHandshakeBtn: Button
     private lateinit var viewerHandshakeCard: LinearLayout
     private lateinit var viewerMuteBtn: ImageButton
+    private lateinit var viewerQualityBtn: Button
     private lateinit var viewerNowPlayingTitle: TextView
     private lateinit var viewerNowPlayingSub: TextView
     private lateinit var viewerSeekBar: SeekBar
@@ -421,6 +423,7 @@ class MainActivity : AppCompatActivity() {
         hostAnswerInput = findViewById(R.id.hostAnswerInput)
         hostConnectAnswerBtn = findViewById(R.id.hostConnectAnswerBtn)
         hostNewInviteBtn = findViewById(R.id.hostNewInviteBtn)
+        hostQualityBtn = findViewById(R.id.hostQualityBtn)
         hostNowPlayingTitle = findViewById(R.id.hostNowPlayingTitle)
         hostNowPlayingSub = findViewById(R.id.hostNowPlayingSub)
         hostSeekBar = findViewById(R.id.hostSeekBar)
@@ -461,6 +464,7 @@ class MainActivity : AppCompatActivity() {
         viewerToggleHandshakeBtn = findViewById(R.id.viewerToggleHandshakeBtn)
         viewerHandshakeCard = findViewById(R.id.viewerHandshakeCard)
         viewerMuteBtn = findViewById(R.id.viewerMuteBtn)
+        viewerQualityBtn = findViewById(R.id.viewerQualityBtn)
         viewerNowPlayingTitle = findViewById(R.id.viewerNowPlayingTitle)
         viewerNowPlayingSub = findViewById(R.id.viewerNowPlayingSub)
         viewerSeekBar = findViewById(R.id.viewerSeekBar)
@@ -645,6 +649,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val resolvedMode = if (state.active) {
+            state.audioQualityMode
+        } else {
+            AudioQualityMode.loadPreferred(applicationContext).id
+        }
+        val resolvedTier = if (state.active) {
+            state.activeAudioTier
+        } else {
+            (AudioQualityTier.fromId(resolvedMode) ?: AudioQualityTier.HIGH).id
+        }
+        updateQualityChip(hostQualityBtn, resolvedMode, resolvedTier)
+
         renderNowPlaying(
             info = state.nowPlaying,
             activeItem = state.activeQueueItem,
@@ -685,6 +701,7 @@ class MainActivity : AppCompatActivity() {
         viewerMuteBtn.setBackgroundResource(
             if (state.muted) R.drawable.bg_btn_danger_soft else R.drawable.bg_circle_transport
         )
+        updateQualityChip(viewerQualityBtn, state.audioQualityMode, state.activeAudioTier)
 
         if (!state.error.isNullOrBlank()) {
             viewerErrorText.text = state.error
@@ -708,6 +725,18 @@ class MainActivity : AppCompatActivity() {
         viewerHandshakeCard.visibility =
             if (!state.connected || viewerHandshakeExpandedManually) View.VISIBLE else View.GONE
         viewerToggleHandshakeBtn.text = if (viewerHandshakeExpandedManually) "Hide" else "Codes"
+
+        val resolvedMode = if (state.active) {
+            state.audioQualityMode
+        } else {
+            AudioQualityMode.loadPreferred(applicationContext).id
+        }
+        val resolvedTier = if (state.active) {
+            state.activeAudioTier
+        } else {
+            (AudioQualityTier.fromId(resolvedMode) ?: AudioQualityTier.HIGH).id
+        }
+        updateQualityChip(hostQualityBtn, resolvedMode, resolvedTier)
 
         renderNowPlaying(
             info = state.nowPlaying,
@@ -1564,6 +1593,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<ImageButton>(R.id.hostPrevBtn).setOnClickListener { HostStreamBus.sendTransport("prev") }
         hostPlayPauseBtn.setOnClickListener { HostStreamBus.sendTransport("toggle") }
         findViewById<ImageButton>(R.id.hostNextBtn).setOnClickListener { HostStreamBus.sendTransport("next") }
+        hostQualityBtn.setOnClickListener { showAudioQualityDialog(isHost = true) }
         bindSeekControls(hostSeekUi, hostSeekBackBtn, hostSeekForwardBtn)
         findViewById<Button>(R.id.hostPlaySongBtn).setOnClickListener {
             val text = hostSongInput.text.toString().trim()
@@ -1627,6 +1657,7 @@ class MainActivity : AppCompatActivity() {
         viewerMuteBtn.setOnClickListener {
             ViewerStreamBus.setMuted(!ViewerStreamBus.currentState.muted)
         }
+        viewerQualityBtn.setOnClickListener { showAudioQualityDialog(isHost = false) }
         findViewById<ImageButton>(R.id.viewerPrevBtn).setOnClickListener { ViewerStreamBus.sendTransport("prev") }
         viewerPlayPauseBtn.setOnClickListener { ViewerStreamBus.sendTransport("toggle") }
         findViewById<ImageButton>(R.id.viewerNextBtn).setOnClickListener { ViewerStreamBus.sendTransport("next") }
@@ -1830,6 +1861,60 @@ class MainActivity : AppCompatActivity() {
             )
         }
         return arr.toString()
+    }
+
+    private fun updateQualityChip(btn: Button, modeId: String, activeTierId: String) {
+        val mode = AudioQualityMode.fromId(modeId)
+        val tier = AudioQualityTier.fromId(activeTierId) ?: AudioQualityTier.HIGH
+        val text = if (mode == AudioQualityMode.AUTO) {
+            "Audio: Auto (${tier.label})"
+        } else {
+            "Audio: ${tier.label}"
+        }
+        btn.text = text
+        val textColor = when (tier) {
+            AudioQualityTier.LOW -> "#FDE68A"
+            AudioQualityTier.MEDIUM -> "#BAE6FD"
+            AudioQualityTier.HIGH -> "#E2E8F0"
+        }
+        btn.setTextColor(Color.parseColor(textColor))
+    }
+
+    private fun showAudioQualityDialog(isHost: Boolean) {
+        if (!isHost && !ViewerStreamBus.currentState.connected) {
+            Toast.makeText(
+                this,
+                "Join the jam first — then either you or Host can switch quality live.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val currentMode = if (isHost) {
+            val hostState = HostStreamBus.currentState
+            if (hostState.active) AudioQualityMode.fromId(hostState.audioQualityMode)
+            else AudioQualityMode.loadPreferred(applicationContext)
+        } else {
+            AudioQualityMode.fromId(ViewerStreamBus.currentState.audioQualityMode)
+        }
+        val modes = AudioQualityMode.entries
+        val labels = modes.map { mode ->
+            val prefix = if (mode == currentMode) "✓ " else "   "
+            "$prefix${mode.menuLabel}"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Audio Bandwidth & Quality")
+            .setItems(labels) { _, which ->
+                val chosen = modes[which]
+                if (isHost) {
+                    HostStreamBus.setAudioQualityMode(applicationContext, chosen)
+                    renderHostState(HostStreamBus.currentState)
+                } else {
+                    ViewerStreamBus.setAudioQualityMode(chosen)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun handleHomeYtAccountClick() {

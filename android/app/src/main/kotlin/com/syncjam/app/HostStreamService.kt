@@ -79,6 +79,8 @@ object HostStreamBus {
         val activeQueueItem: SharedQueueItem? = null,
         val queue: List<SharedQueueItem> = emptyList(),
         val currentQueueIndex: Int = -1,
+        val audioQualityMode: String = AudioQualityMode.AUTO.id,
+        val activeAudioTier: String = AudioQualityTier.HIGH.id,
         val notice: String? = null,
         val error: String? = null
     )
@@ -181,6 +183,17 @@ object HostStreamBus {
     fun notifyInAppTrackEnded(hasPageNext: Boolean = false) {
         activeService?.onInAppTrackEnded(hasPageNext)
     }
+
+    fun setAudioQualityMode(context: android.content.Context, mode: AudioQualityMode) {
+        AudioQualityMode.savePreferred(context, mode)
+        val service = activeService
+        if (service != null) {
+            service.handleSetAudioQualityMode(mode, actor = "Host")
+        } else {
+            val tier = AudioQualityTier.fromId(mode.id) ?: AudioQualityTier.HIGH
+            update { it.copy(audioQualityMode = mode.id, activeAudioTier = tier.id) }
+        }
+    }
 }
 
 class HostStreamService : Service() {
@@ -214,6 +227,20 @@ class HostStreamService : Service() {
     private var lastInAppSeekAtMs: Long = 0L
     private var lastPlaylistsPayloadKey: String = ""
     private var lastPlaylistTracksPayloadKey: String = ""
+    @Volatile
+    private var requestedQualityMode: AudioQualityMode = AudioQualityMode.AUTO
+    @Volatile
+    private var activeAudioTier: AudioQualityTier = AudioQualityTier.HIGH
+    @Volatile
+    private var lastBackpressureAtMs: Long = 0L
+    @Volatile
+    private var lastDegradeAtMs: Long = 0L
+    @Volatile
+    private var lastUpgradeAtMs: Long = 0L
+    @Volatile
+    private var autoCooldownUntilMs: Long = 0L
+    @Volatile
+    private var lastListenerLossAtMs: Long = 0L
 
     // Accessed strictly on mainHandler for predictable queue ordering
     private val upNextQueue = mutableListOf<SharedQueueItem>()
@@ -674,11 +701,23 @@ class HostStreamService : Service() {
         acquireBackgroundLocks()
         SyncJamGeckoEngine.init(applicationContext)
         HostStreamBus.activeService = this
+        val initialMode = AudioQualityMode.loadPreferred(applicationContext)
+        val initialTier = AudioQualityTier.fromId(initialMode.id) ?: AudioQualityTier.HIGH
+        requestedQualityMode = initialMode
+        activeAudioTier = initialTier
+        lastBackpressureAtMs = 0L
+        lastDegradeAtMs = 0L
+        lastUpgradeAtMs = 0L
+        autoCooldownUntilMs = 0L
+        lastListenerLossAtMs = 0L
+
         HostStreamBus.update {
             HostStreamBus.UiState(
                 active = true,
                 mode = mode,
-                status = if (mode == MODE_SERVERLESS) "Creating WhatsApp invite…" else "Connecting to server…"
+                status = if (mode == MODE_SERVERLESS) "Creating WhatsApp invite…" else "Connecting to server…",
+                audioQualityMode = initialMode.id,
+                activeAudioTier = initialTier.id
             )
         }
 
@@ -793,14 +832,23 @@ class HostStreamService : Service() {
         audioThread = Thread {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val pcmBuffer = ShortArray(frameSamples)
+            val accumBuffer = ShortArray(frameSamples * 2) // up to 40ms @ 48kHz stereo
+            var accumSamples = 0
+            var accumReads = 0
+            var currentBatchTier = activeAudioTier
             var packetSeq = 0
             var silentFrameStreak = 5
             var rampSamplesRemaining = 0
             val totalRampSamples = 288 // ~6ms @ 48kHz to prevent decoder startup pops
+            var highBackpressureStreak = 0
+            var lastAutoUpgradeCheckMs = 0L
+
             while (isStreaming.get()) {
                 val read = recorder.read(pcmBuffer, 0, pcmBuffer.size, AudioRecord.READ_BLOCKING)
                 if (read <= 0 || audioChannels.isEmpty()) {
                     silentFrameStreak = (silentFrameStreak + 1).coerceAtMost(50)
+                    accumSamples = 0
+                    accumReads = 0
                     continue
                 }
                 var maxAbs = 0
@@ -827,22 +875,68 @@ class HostStreamService : Service() {
                         rampSamplesRemaining -= 1
                     }
                 }
+
+                val targetTier = activeAudioTier
+                if (targetTier != currentBatchTier) {
+                    currentBatchTier = targetTier
+                    accumSamples = 0
+                    accumReads = 0
+                }
+
+                val toCopy = minOf(read, accumBuffer.size - accumSamples)
+                if (toCopy > 0) {
+                    System.arraycopy(pcmBuffer, 0, accumBuffer, accumSamples, toCopy)
+                    accumSamples += toCopy
+                    accumReads += 1
+                }
+                if (accumReads < currentBatchTier.captureReadsPerPacket) {
+                    continue
+                }
+
+                val downsampled = ImaAdpcmCodec.downsample48kStereo(accumBuffer, accumSamples, currentBatchTier)
+                accumSamples = 0
+                accumReads = 0
+                if (downsampled.isEmpty()) continue
+
                 val seq = packetSeq++
                 val encoded = ImaAdpcmCodec.encodePacket(
-                    pcmInterleaved = pcmBuffer,
-                    sampleCount = read,
-                    channels = channels,
-                    sampleRate = sampleRate,
+                    pcmInterleaved = downsampled,
+                    sampleCount = downsampled.size,
+                    channels = currentBatchTier.channels,
+                    sampleRate = currentBatchTier.sampleRate,
                     sequenceNumber = seq
                 )
+
+                var maxBuffered = 0L
                 for (dc in audioChannels.values) {
-                    if (dc.state() == DataChannel.State.OPEN && dc.bufferedAmount() < 262144L) {
+                    if (dc.state() != DataChannel.State.OPEN) continue
+                    val buffered = dc.bufferedAmount()
+                    if (buffered > maxBuffered) maxBuffered = buffered
+                    if (buffered < 262144L) {
                         runCatching {
                             val directBuf = ByteBuffer.allocateDirect(encoded.size).apply {
                                 put(encoded)
                                 flip()
                             }
                             dc.send(DataChannel.Buffer(directBuf, true))
+                        }
+                    }
+                }
+
+                if (requestedQualityMode == AudioQualityMode.AUTO && connectedPeers.isNotEmpty()) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (maxBuffered >= 20480L) {
+                        lastBackpressureAtMs = now
+                        highBackpressureStreak += 1
+                        if (highBackpressureStreak >= 12 || maxBuffered >= 81920L) {
+                            highBackpressureStreak = 0
+                            stepDownAutoTier("slow network")
+                        }
+                    } else {
+                        highBackpressureStreak = 0
+                        if (now - lastAutoUpgradeCheckMs >= 5000L) {
+                            lastAutoUpgradeCheckMs = now
+                            maybeStepUpAutoTier(now, maxBuffered)
                         }
                     }
                 }
@@ -864,6 +958,7 @@ class HostStreamService : Service() {
                     mainHandler.post {
                         broadcastNowPlaying(HostStreamBus.currentState.nowPlaying)
                         syncQueueToBusAndPeers()
+                        broadcastAudioQuality()
                         val acct = YtAccountBus.currentState
                         broadcastPlaylistsState(acct)
                         if (!acct.selectedPlaylistId.isNullOrBlank() && acct.selectedTracks.isNotEmpty()) {
@@ -940,7 +1035,95 @@ class HostStreamService : Service() {
             }
             "queue_play" -> handleQueuePlay(msg.optInt("index", -1))
             "queue_remove" -> handleQueueRemove(msg.optInt("index", -1))
+            "set_audio_quality" -> {
+                val mode = AudioQualityMode.fromId(msg.optString("mode"))
+                handleSetAudioQualityMode(mode, actor = peerLabel)
+            }
+            "net_health" -> {
+                val losses = msg.optInt("losses", 0)
+                if (losses > 0) {
+                    val now = SystemClock.elapsedRealtime()
+                    lastListenerLossAtMs = now
+                    if (requestedQualityMode == AudioQualityMode.AUTO && losses >= 2) {
+                        stepDownAutoTier("4G packet loss")
+                    }
+                }
+            }
         }
+    }
+
+    fun handleSetAudioQualityMode(mode: AudioQualityMode, actor: String) {
+        AudioQualityMode.savePreferred(applicationContext, mode)
+        requestedQualityMode = mode
+        val nextTier = when (mode) {
+            AudioQualityMode.AUTO -> activeAudioTier
+            else -> AudioQualityTier.fromId(mode.id) ?: AudioQualityTier.HIGH
+        }
+        activeAudioTier = nextTier
+        HostStreamBus.update {
+            it.copy(audioQualityMode = mode.id, activeAudioTier = nextTier.id)
+        }
+        broadcastAudioQuality()
+        val label = if (mode == AudioQualityMode.AUTO) {
+            "Auto (${nextTier.label})"
+        } else {
+            nextTier.label
+        }
+        emitNotice("$actor set audio quality to $label", sendToRemote = true)
+    }
+
+    private fun stepDownAutoTier(reason: String) {
+        if (requestedQualityMode != AudioQualityMode.AUTO) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastDegradeAtMs < 2500L) return
+        val downgraded = when (activeAudioTier) {
+            AudioQualityTier.HIGH -> AudioQualityTier.MEDIUM
+            AudioQualityTier.MEDIUM -> AudioQualityTier.LOW
+            AudioQualityTier.LOW -> return
+        }
+        val bouncedSoonAfterUpgrade = lastUpgradeAtMs > 0L && (now - lastUpgradeAtMs) < 12000L
+        lastDegradeAtMs = now
+        autoCooldownUntilMs = now + if (bouncedSoonAfterUpgrade) 40000L else 20000L
+        activeAudioTier = downgraded
+        mainHandler.post {
+            if (!isStreaming.get() || requestedQualityMode != AudioQualityMode.AUTO) return@post
+            HostStreamBus.update { it.copy(activeAudioTier = downgraded.id) }
+            broadcastAudioQuality()
+            emitNotice("Auto switched audio to ${downgraded.label} ($reason)", sendToRemote = true)
+        }
+    }
+
+    private fun maybeStepUpAutoTier(now: Long, maxBuffered: Long) {
+        if (requestedQualityMode != AudioQualityMode.AUTO) return
+        val upgraded = when (activeAudioTier) {
+            AudioQualityTier.LOW -> AudioQualityTier.MEDIUM
+            AudioQualityTier.MEDIUM -> AudioQualityTier.HIGH
+            AudioQualityTier.HIGH -> return
+        }
+        if (now <= autoCooldownUntilMs ||
+            (now - lastDegradeAtMs) < 25000L ||
+            (now - lastBackpressureAtMs) < 20000L ||
+            (now - lastListenerLossAtMs) < 25000L ||
+            maxBuffered >= 4096L
+        ) {
+            return
+        }
+        lastUpgradeAtMs = now
+        autoCooldownUntilMs = now + 15000L
+        activeAudioTier = upgraded
+        mainHandler.post {
+            if (!isStreaming.get() || requestedQualityMode != AudioQualityMode.AUTO) return@post
+            HostStreamBus.update { it.copy(activeAudioTier = upgraded.id) }
+            broadcastAudioQuality()
+        }
+    }
+
+    private fun broadcastAudioQuality() {
+        broadcastControlJson(JSONObject().apply {
+            put("type", "audio_quality")
+            put("mode", requestedQualityMode.id)
+            put("tier", activeAudioTier.id)
+        })
     }
 
     private fun syncAccountPlaylistsToPeers(state: YtAccountBus.State) {

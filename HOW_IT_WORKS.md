@@ -11,13 +11,13 @@ SyncJam replaces all three so multiple friends can listen and control music toge
 
 ---
 
-## 1. High-Level Architecture (`v1.5.4`)
+## 1. High-Level Architecture (`v1.5.5`)
 
 ```text
   [Host Phone]                                           [Friend Phones #1, #2, ...]
   ------------                                           ---------------------------
-  Built-in GeckoView + uBlock Origin                     140ms Paced Jitter Buffer + PLC -> AudioTrack (>=320ms)
-  (music.youtube.com, background-play ext)               & Live Track / Queue / Playlist State P2P
+  Built-in GeckoView + uBlock Origin                     Time-Based Jitter Buffer (140-200ms) + PLC -> AudioTrack (>=320ms)
+  (music.youtube.com, background-play ext)               & Live Track / Quality / Queue / Playlist State P2P
          |
          +--- Native OkHttp InnerTube client (authenticated YouTube Music playlists)
          |
@@ -25,12 +25,13 @@ SyncJam replaces all three so multiple friends can listen and control music toge
             (USAGE_MEDIA + addMatchingUid(myUid))
             48 kHz stereo PCM -> other apps excluded
          |
-         v  ImaAdpcmCodec ('S2' sequenced 4:1 compression)
+         v  AudioQualityTier downsample + ImaAdpcmCodec ('S2' sequenced 4:1)
+            High: 48k Stereo (20ms) | Balanced: 24k Stereo (40ms) | Low 4G: 16k Mono (40ms, ~75 kbps)
          |
-         +--- WebRTC DataChannel "audio-pcm" (unordered, 150ms PR-SCTP) --> Bluetooth A2DP / Speaker
+         +--- WebRTC DataChannel "audio-pcm" (unordered, 180ms PR-SCTP) --> Bluetooth A2DP / Speaker
          |
-         +--- WebRTC DataChannel "control"   (ordered)   <--> Play/Pause/Skip, SeekBar,
-                                                              Queue & Host Playlists JSON
+         +--- WebRTC DataChannel "control"   (ordered)   <--> Play/Pause/Skip, SeekBar, net_health,
+                                                              set_audio_quality, Queue & Playlists JSON
 ```
 
 ---
@@ -56,11 +57,11 @@ When phones sit behind 5G cellular NATs or home routers, neither initially knows
    - SyncJam configures `.addMatchingUsage(AudioAttributes.USAGE_MEDIA)` paired with `.addMatchingUid(Process.myUid())` (and `android:allowAudioPlaybackCapture="true"` in `AndroidManifest.xml`), capturing **only** audio emitted by SyncJam itself at **48,000 Hz stereo 16-bit PCM** (`960` frames = `20 ms`).
    - Every other app on the Host phone (Instagram Reels, WhatsApp audio messages, calls, games) uses a different UID and is ignored by Android's audio mixer.
    - **Zero screen pixels leave the phone:** On Android 14+, `MainActivity` passes `MediaProjectionConfig.createConfigForDefaultDisplay()` and `HostStreamService` creates a tiny local `16x16` `ImageReader` `VirtualDisplay` that discards every dummy frame immediately (`acquireLatestImage()?.close()`). This prevents OxygenOS / Nothing OS from idling the `MediaProjection` when switching apps or locking the screen while keeping capture alive in background.
-2. **4:1 IMA ADPCM Compression & Sequencing (`ImaAdpcmCodec.kt` & `web/adpcm.js`):**
-   Compresses raw ~1.5 Mbps stereo PCM 4:1 using 4-bit IMA ADPCM samples with a compact 24-byte sequenced `'S2'` packet header (keeping full `'SJ'` decode compatibility) plus smooth exponential packet-loss concealment (`generateConcealmentPcm`) on dropped cellular frames.
-3. **Dual WebRTC DataChannels & Paced Jitter Buffer (`HostStreamService.kt`, `ServerlessViewerService.kt`, `WebRtcIceHelper.kt`):**
-   - `"audio-pcm"` (`ordered = false`, `maxRetransmitTimeMs = 150`, `bufferedAmount() < 262144L` guard): recovers transient 5G drops across song changes without stalling newer packets, while `HostStreamService` applies a `6 ms` soft fade-in ramp when audio resumes from silence.
-   - `ServerlessViewerService` prebuffers `7` frames (`~140 ms`), loads `4` frames into a `>= 320 ms` `AudioTrack` before calling `play()`, paces lead time (`~90–115 ms`) so queued frames remain inside `jitterQueue` for reordering, pauses/flushes cleanly across silent gaps, and auto-rebuilds `AudioTrack` safely on Android 16 / Bluetooth route shifts with `USAGE_MEDIA` `JavaAudioDeviceModule`.
+2. **4:1 IMA ADPCM Compression, Downsampling & Sequencing (`ImaAdpcmCodec.kt` & `web/adpcm.js`):**
+   Compresses captured audio using 4-bit IMA ADPCM samples with a compact 24-byte sequenced `'S2'` packet header (keeping full `'SJ'` decode compatibility), boxcar anti-aliased `48 kHz` -> `24 kHz` stereo (`~205 kbps`) / `16 kHz` mono (`~75 kbps`) tiers, and smooth exponential packet-loss concealment (`generateConcealmentPcm`).
+3. **Dual WebRTC DataChannels, Paced Jitter Buffer & Auto Quality (`HostStreamService.kt`, `ServerlessViewerService.kt`, `WebRtcIceHelper.kt`):**
+   - `"audio-pcm"` (`ordered = false`, `maxRetransmitTimeMs = 180`, `bufferedAmount() < 262144L` guard): recovers transient 4G/5G drops without stalling newer packets, while `HostStreamService` applies a `6 ms` soft fade-in ramp when resuming from silence and supports manual (`Low 4G` / `Medium` / `High`) or `Auto` bitrate adaptation driven by `bufferedAmount()` + listener `net_health` reports.
+   - `ServerlessViewerService` prebuffers time-based windows (`140 ms` High, `160 ms` Balanced, `200 ms` Low 4G), loads `>= 80 ms` into a `>= 320 ms` `AudioTrack` before calling `play()`, paces lead time (`~90–115 ms`), pauses/flushes cleanly across silent gaps and format changes, and auto-rebuilds `AudioTrack` safely on Android 16 / Bluetooth route shifts with `USAGE_MEDIA` `JavaAudioDeviceModule`.
    - `"control"` (`ordered = true`): bidirectional JSON sync for `now_playing` (including live `positionMs` and `durationMs`), `transport`, `seek_to`, `seek_by`, `open_song`, `queue_play`, `queue_remove`, `queue_state` (including `listenerCount`), `playlists_state`, `playlist_open`, `playlist_tracks`, `playlist_queue_all`, and `notice`.
 
 ---
