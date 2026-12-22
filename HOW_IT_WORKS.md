@@ -11,23 +11,23 @@ SyncJam replaces all three so multiple friends can listen and control music toge
 
 ---
 
-## 1. High-Level Architecture (`v1.5.3`)
+## 1. High-Level Architecture (`v1.5.4`)
 
 ```text
   [Host Phone]                                           [Friend Phones #1, #2, ...]
   ------------                                           ---------------------------
-  Built-in GeckoView + uBlock Origin                     100ms Ordered Jitter Buffer + PLC -> AudioTrack (>=200ms)
+  Built-in GeckoView + uBlock Origin                     140ms Paced Jitter Buffer + PLC -> AudioTrack (>=320ms)
   (music.youtube.com, background-play ext)               & Live Track / Queue / Playlist State P2P
          |
          +--- Native OkHttp InnerTube client (authenticated YouTube Music playlists)
          |
-         v  Android AudioPlaybackCapture
+         v  Android AudioPlaybackCapture (6ms silence-resume ramp)
             (USAGE_MEDIA + addMatchingUid(myUid))
             48 kHz stereo PCM -> other apps excluded
          |
          v  ImaAdpcmCodec ('S2' sequenced 4:1 compression)
          |
-         +--- WebRTC DataChannel "audio-pcm" (unordered, 80ms PR-SCTP) ---> Bluetooth A2DP / Speaker
+         +--- WebRTC DataChannel "audio-pcm" (unordered, 150ms PR-SCTP) --> Bluetooth A2DP / Speaker
          |
          +--- WebRTC DataChannel "control"   (ordered)   <--> Play/Pause/Skip, SeekBar,
                                                               Queue & Host Playlists JSON
@@ -58,8 +58,9 @@ When phones sit behind 5G cellular NATs or home routers, neither initially knows
    - **Zero screen pixels leave the phone:** On Android 14+, `MainActivity` passes `MediaProjectionConfig.createConfigForDefaultDisplay()` and `HostStreamService` creates a tiny local `16x16` `ImageReader` `VirtualDisplay` that discards every dummy frame immediately (`acquireLatestImage()?.close()`). This prevents OxygenOS / Nothing OS from idling the `MediaProjection` when switching apps or locking the screen while keeping capture alive in background.
 2. **4:1 IMA ADPCM Compression & Sequencing (`ImaAdpcmCodec.kt` & `web/adpcm.js`):**
    Compresses raw ~1.5 Mbps stereo PCM 4:1 using 4-bit IMA ADPCM samples with a compact 24-byte sequenced `'S2'` packet header (keeping full `'SJ'` decode compatibility) plus smooth exponential packet-loss concealment (`generateConcealmentPcm`) on dropped cellular frames.
-3. **Dual WebRTC DataChannels & Ordered Jitter Buffer (`HostStreamService.kt`, `ServerlessViewerService.kt`, `WebRtcIceHelper.kt`):**
-   - `"audio-pcm"` (`ordered = false`, `maxRetransmitTimeMs = 80`, `bufferedAmount() < 65536L` guard): recovers transient 5G drops cleanly without stalling newer packets, while `ServerlessViewerService` buffers `5` frames (`~100 ms`), discards out-of-order late frames, sizes `AudioTrack` to `>= 200 ms`, synchronizes & auto-rebuilds `AudioTrack` on Android 16 / Bluetooth route shifts, and initializes WebRTC `JavaAudioDeviceModule` with `USAGE_MEDIA` / `CONTENT_TYPE_MUSIC`.
+3. **Dual WebRTC DataChannels & Paced Jitter Buffer (`HostStreamService.kt`, `ServerlessViewerService.kt`, `WebRtcIceHelper.kt`):**
+   - `"audio-pcm"` (`ordered = false`, `maxRetransmitTimeMs = 150`, `bufferedAmount() < 262144L` guard): recovers transient 5G drops across song changes without stalling newer packets, while `HostStreamService` applies a `6 ms` soft fade-in ramp when audio resumes from silence.
+   - `ServerlessViewerService` prebuffers `7` frames (`~140 ms`), loads `4` frames into a `>= 320 ms` `AudioTrack` before calling `play()`, paces lead time (`~90–115 ms`) so queued frames remain inside `jitterQueue` for reordering, pauses/flushes cleanly across silent gaps, and auto-rebuilds `AudioTrack` safely on Android 16 / Bluetooth route shifts with `USAGE_MEDIA` `JavaAudioDeviceModule`.
    - `"control"` (`ordered = true`): bidirectional JSON sync for `now_playing` (including live `positionMs` and `durationMs`), `transport`, `seek_to`, `seek_by`, `open_song`, `queue_play`, `queue_remove`, `queue_state` (including `listenerCount`), `playlists_state`, `playlist_open`, `playlist_tracks`, `playlist_queue_all`, and `notice`.
 
 ---

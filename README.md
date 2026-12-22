@@ -51,19 +51,17 @@ Install the same `SyncJam` APK (`arm64-v8a`, Android 8.0+ / Hosting requires And
 
 ---
 
-## Recent Changes (`v1.5.3`)
+## Recent Changes (`v1.5.4`)
 
-- **Fixed `AudioTrack` Pointer Crash on Android 16 / Route Changes:** Synchronized `AudioTrack` lifecycle & writes, guaranteed ordered shutdown before native `release()`, added `STATE_INITIALIZED` verification, and wrapped `play()`/`write()` with automatic recovery when Bluetooth or OS audio routing invalidates the track (`Nothing A001T` / Android 16 crash fix).
-- **Smoother Bluetooth & 5G Audio Playback:**
-  - Added sequenced `'S2'` IMA ADPCM packets (`ImaAdpcmCodec.kt`) + smooth packet-loss concealment (`generateConcealmentPcm`) and kept `'SJ'` compatibility.
-  - Enabled an `80 ms` PR-SCTP retransmit window (`ordered = false, maxRetransmitTimeMs = 80`) over WebRTC and an ordered `~100 ms` jitter buffer + `>= 200 ms` `AudioTrack` ring buffer in `ServerlessViewerService.kt`.
-  - Configured WebRTC `JavaAudioDeviceModule` (`USAGE_MEDIA` / `CONTENT_TYPE_MUSIC`, AEC/NS off) and listener `AudioFocusRequest` so Bluetooth headsets stay in high-quality A2DP media mode.
+- **Between-Song Transition & Pacing Polish:**
+  - Added paced jitter-buffer playout (`TARGET_JITTER_FRAMES = 7` / `~140 ms` prebuffer, prefilling `4` frames into `AudioTrack` before `play()`, holding `AudioTrack` lead at `~90–115 ms` so queued frames remain in `jitterQueue` for reordering).
+  - Gracefully ramps down and pauses/flushes `AudioTrack` across silent gaps instead of letting Bluetooth A2DP hit hardware underruns while prebuffering the next track.
+  - Added a `6 ms` soft fade-in ramp when resuming from silence in `HostStreamService`, widened PR-SCTP audio recovery (`maxRetransmitTimeMs = 150`) and congestion buffer (`262144` bytes), and expanded listener `AudioTrack` ring buffer to `>= 320 ms`.
 
-### Earlier in `v1.5.2`
+### Earlier in `v1.5.3` & `v1.5.2`
 
-- **Native InnerTube Playlist Sync (`HTTP 403` Fix):** Moved YouTube Music playlist and track API calls from WebExtension `background.js` (where `fetch()` sends `Origin: moz-extension://...`) into native Kotlin `OkHttpClient` (`SongResolver.kt`) with proper `Origin: https://music.youtube.com`, `Referer`, `User-Agent`, cookies, and `SAPISIDHASH` signing plus automatic session refresh.
-- **Fast Startup & Zero Song-Switch Delay:** Removed eager `GeckoRuntime` initialization at cold launch, skipped account checks during `/watch` playback in `content.js`, added a fast-path guard to `SyncJamGeckoEngine.attachView()`, separated temporary auth view from the player view, and parked `GeckoSession` to `about:blank` + inactive when idle.
-- **Auto-Closing Login & Studio-Dark Icon:** Replaced the multi-button browser toolbar inside the Sign-In sheet with an auto-closing flow and a native account action dialog, updated adaptive/round launcher vectors (`ic_launcher_*`, `ic_logo_syncjam`), and enabled `adjustResize`.
+- **Fixed `AudioTrack` Pointer Crash on Android 16 (`v1.5.3`):** Synchronized `AudioTrack` lifecycle & writes, guaranteed ordered teardown before `release()`, added `STATE_INITIALIZED` checks and automatic recovery on Bluetooth route switches (`Nothing A001T` / Android 16), sequenced `'S2'` ADPCM framing + packet-loss concealment, and `USAGE_MEDIA` `JavaAudioDeviceModule` configuration.
+- **Native InnerTube Playlist Sync & Fast Startup (`v1.5.2`):** Moved playlist/track calls into Kotlin `OkHttpClient` (fixing `HTTP 403`), removed eager background browser startup, auto-closed login, and added Studio-Dark adaptive app icons.
 
 ### Strict 5G NAT Troubleshooting
 - Most Wi-Fi and mobile connections connect directly peer-to-peer.

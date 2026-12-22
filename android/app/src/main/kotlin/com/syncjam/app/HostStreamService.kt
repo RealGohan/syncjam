@@ -794,9 +794,39 @@ class HostStreamService : Service() {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val pcmBuffer = ShortArray(frameSamples)
             var packetSeq = 0
+            var silentFrameStreak = 5
+            var rampSamplesRemaining = 0
+            val totalRampSamples = 288 // ~6ms @ 48kHz to prevent decoder startup pops
             while (isStreaming.get()) {
                 val read = recorder.read(pcmBuffer, 0, pcmBuffer.size, AudioRecord.READ_BLOCKING)
-                if (read <= 0 || audioChannels.isEmpty()) continue
+                if (read <= 0 || audioChannels.isEmpty()) {
+                    silentFrameStreak = (silentFrameStreak + 1).coerceAtMost(50)
+                    continue
+                }
+                var maxAbs = 0
+                for (i in 0 until read) {
+                    val v = kotlin.math.abs(pcmBuffer[i].toInt())
+                    if (v > maxAbs) maxAbs = v
+                    if (maxAbs >= 64) break
+                }
+                if (maxAbs < 64) {
+                    silentFrameStreak = (silentFrameStreak + 1).coerceAtMost(50)
+                } else {
+                    if (silentFrameStreak >= 3) {
+                        rampSamplesRemaining = totalRampSamples * channels
+                    }
+                    silentFrameStreak = 0
+                }
+                if (rampSamplesRemaining > 0) {
+                    val stepTotal = totalRampSamples * channels
+                    for (i in 0 until read) {
+                        if (rampSamplesRemaining <= 0) break
+                        val done = stepTotal - rampSamplesRemaining
+                        val gain = done.toFloat() / stepTotal.toFloat()
+                        pcmBuffer[i] = (pcmBuffer[i] * gain).toInt().coerceIn(-32768, 32767).toShort()
+                        rampSamplesRemaining -= 1
+                    }
+                }
                 val seq = packetSeq++
                 val encoded = ImaAdpcmCodec.encodePacket(
                     pcmInterleaved = pcmBuffer,
@@ -806,7 +836,7 @@ class HostStreamService : Service() {
                     sequenceNumber = seq
                 )
                 for (dc in audioChannels.values) {
-                    if (dc.state() == DataChannel.State.OPEN && dc.bufferedAmount() < 65536L) {
+                    if (dc.state() == DataChannel.State.OPEN && dc.bufferedAmount() < 262144L) {
                         runCatching {
                             val directBuf = ByteBuffer.allocateDirect(encoded.size).apply {
                                 put(encoded)
