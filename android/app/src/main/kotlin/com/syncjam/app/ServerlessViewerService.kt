@@ -21,6 +21,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import org.json.JSONObject
@@ -257,6 +258,7 @@ class ServerlessViewerService : Service() {
     private var audioTrack: AudioTrack? = null
     private var audioTrackSampleRate: Int = 0
     private var audioTrackChannels: Int = 0
+    private var totalFramesWritten: Long = 0L
 
     private val jitterLock = Object()
     private val jitterBuffer = TreeMap<Int, QueuedAudioPacket>()
@@ -610,6 +612,15 @@ class ServerlessViewerService : Service() {
                     it.copy(audioQualityMode = modeId, activeAudioTier = tierId)
                 }
             }
+            "opus_config" -> {
+                val b64 = msg.optString("data")
+                if (b64.isNotEmpty()) {
+                    val cfgBytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
+                    if (cfgBytes != null) {
+                        handleOpusConfigPacket(cfgBytes)
+                    }
+                }
+            }
             "notice" -> {
                 val text = msg.optString("text")
                 if (text.isNotBlank()) {
@@ -651,18 +662,27 @@ class ServerlessViewerService : Service() {
         }, 2000L)
     }
 
+    private fun handleOpusConfigPacket(bytes: ByteArray) {
+        if (!isRunning.get()) return
+        val cfg = OpusPacketFormat.parseConfigPacket(bytes) ?: return
+        val tier = AudioQualityTier.entries.getOrNull(cfg.tierOrdinal) ?: AudioQualityTier.HIGH
+        currentReceiveTier = tier
+        synchronized(jitterLock) {
+            val prev = pendingOpusConfig
+            if (prev != null && prev.tierOrdinal == cfg.tierOrdinal && prev.csd0.contentEquals(cfg.csd0)) {
+                return
+            }
+            pendingOpusConfig = cfg
+            pendingOpusConfigVersion += 1
+            jitterLock.notifyAll()
+        }
+    }
+
     private fun enqueueAudioPacket(bytes: ByteArray) {
         if (!isRunning.get() || bytes.isEmpty()) return
 
         if (OpusPacketFormat.isOpusConfig(bytes)) {
-            val cfg = OpusPacketFormat.parseConfigPacket(bytes) ?: return
-            val tier = AudioQualityTier.entries.getOrNull(cfg.tierOrdinal) ?: AudioQualityTier.HIGH
-            currentReceiveTier = tier
-            pendingOpusConfig = cfg
-            pendingOpusConfigVersion += 1
-            synchronized(jitterLock) {
-                jitterLock.notifyAll()
-            }
+            handleOpusConfigPacket(bytes)
             return
         }
 
@@ -693,7 +713,7 @@ class ServerlessViewerService : Service() {
                 jitterBuffer.clear()
             }
             jitterBuffer[packet.seq] = packet
-            while (jitterBuffer.size > 40) {
+            while (jitterBuffer.size > 48) {
                 val oldest = jitterBuffer.firstKey() ?: break
                 jitterBuffer.remove(oldest)
             }
@@ -720,6 +740,23 @@ class ServerlessViewerService : Service() {
         return total
     }
 
+    private fun getAudioTrackQueuedMsLocked(): Pair<Long, Boolean> {
+        synchronized(audioTrackLock) {
+            val track = audioTrack ?: return 0L to false
+            if (track.state != AudioTrack.STATE_INITIALIZED || audioTrackSampleRate <= 0) {
+                return 0L to false
+            }
+            val played = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            val sr = audioTrackSampleRate.toLong()
+            return if (played > 0L) {
+                val queuedFrames = (totalFramesWritten - played).coerceAtLeast(0L)
+                (queuedFrames * 1000L / sr) to true
+            } else {
+                (totalFramesWritten * 1000L / sr) to false
+            }
+        }
+    }
+
     private fun runPlayoutLoop() {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
         var opusDecoder: OpusStreamDecoder? = null
@@ -729,6 +766,7 @@ class ServerlessViewerService : Service() {
         var bufferStartMs = 0L
         var missingSinceMs = 0L
         var emptySinceMs = 0L
+        var resumeWaitStartMs = 0L
         var lastLeft: Short = 0
         var lastRight: Short = 0
         var fadedOutSilence = true
@@ -738,6 +776,7 @@ class ServerlessViewerService : Service() {
             while (isRunning.get() && !Thread.currentThread().isInterrupted) {
                 var packetToPlay: QueuedAudioPacket? = null
                 var emitFadeOut = false
+                val (queuedTrackMs, headAdvancing) = getAudioTrackQueuedMsLocked()
 
                 synchronized(jitterLock) {
                     if (!isRunning.get()) return@synchronized
@@ -754,7 +793,7 @@ class ServerlessViewerService : Service() {
                         }
                         val queuedMs = queuedDurationMsLocked()
                         val targetPrebuffer = currentReceiveTier.targetPrebufferMs
-                        if (queuedMs < targetPrebuffer && !(now - bufferStartMs >= 200L && queuedMs >= 40L)) {
+                        if (queuedMs < targetPrebuffer && !(now - bufferStartMs >= 220L && queuedMs >= 80L)) {
                             runCatching { jitterLock.wait(10L) }
                             return@synchronized
                         }
@@ -770,27 +809,59 @@ class ServerlessViewerService : Service() {
 
                     if (jitterBuffer.isEmpty()) {
                         missingSinceMs = 0L
+                        resumeWaitStartMs = 0L
                         if (emptySinceMs == 0L) {
                             emptySinceMs = now
                         }
-                        if (now - emptySinceMs >= 350L) {
+                        val emptyElapsed = now - emptySinceMs
+                        if (emptyElapsed >= 100L && queuedTrackMs <= 28L && !fadedOutSilence) {
+                            fadedOutSilence = true
+                            needSoftFadeIn = true
+                            emitFadeOut = true
+                            return@synchronized
+                        }
+                        if (emptyElapsed >= 1200L) {
                             bufferedPlaying = false
                             bufferStartMs = 0L
                             needSoftFadeIn = true
                             expectedSeq = -1
-                            if (!fadedOutSilence) {
-                                fadedOutSilence = true
-                                emitFadeOut = true
-                            } else {
-                                runCatching { jitterLock.wait(25L) }
-                            }
+                            runCatching { jitterLock.wait(25L) }
                         } else {
                             runCatching { jitterLock.wait(10L) }
                         }
                         return@synchronized
                     }
 
+                    // If we faded cleanly during a micro-hiccup (< 1200ms), cushion up to 40ms (60ms max wait) before resuming
+                    if (fadedOutSilence && emptySinceMs > 0L) {
+                        if (resumeWaitStartMs == 0L) {
+                            resumeWaitStartMs = now
+                        }
+                        val queuedMs = queuedDurationMsLocked()
+                        if (queuedMs < 40L && (now - resumeWaitStartMs) < 60L) {
+                            runCatching { jitterLock.wait(8L) }
+                            return@synchronized
+                        }
+                    }
                     emptySinceMs = 0L
+                    resumeWaitStartMs = 0L
+
+                    // Keep ~120ms in AudioTrack HAL while retaining ~80-140ms cushion inside jitterBuffer
+                    while (jitterBuffer.size > 36) {
+                        val oldest = jitterBuffer.firstKey() ?: break
+                        jitterBuffer.remove(oldest)
+                        if (expectedSeq < jitterBuffer.firstKey()) {
+                            expectedSeq = jitterBuffer.firstKey()
+                        }
+                    }
+                    if (jitterBuffer.size <= 22 &&
+                        ((headAdvancing && queuedTrackMs >= 130L) || (!headAdvancing && queuedTrackMs >= 150L))
+                    ) {
+                        val paceWait = if (headAdvancing) (queuedTrackMs - 120L).coerceIn(4L, 14L) else 8L
+                        runCatching { jitterLock.wait(paceWait) }
+                        return@synchronized
+                    }
+
                     if (expectedSeq < 0) {
                         expectedSeq = jitterBuffer.firstKey()
                     }
@@ -823,24 +894,34 @@ class ServerlessViewerService : Service() {
                     }
                     val waitedMs = now - missingSinceMs
                     val queuedMs = queuedDurationMsLocked()
-                    if (waitedMs < currentReceiveTier.missingWaitMs && queuedMs < 260L) {
-                        runCatching { jitterLock.wait(8L) }
+                    if (waitedMs < currentReceiveTier.missingWaitMs && queuedMs < 280L && queuedTrackMs > 28L) {
+                        runCatching { jitterLock.wait(6L) }
                         return@synchronized
                     }
 
                     networkLossCount.incrementAndGet()
-                    missingSinceMs = 0L
                     if (firstSeq - expectedSeq > 8 || jitterBuffer.size >= 15) {
+                        missingSinceMs = 0L
                         expectedSeq = firstSeq
                         packetToPlay = jitterBuffer.remove(expectedSeq)
                         expectedSeq += 1
                         needSoftFadeIn = true
                     } else {
                         expectedSeq += 1
-                        needSoftFadeIn = true
-                        if (!fadedOutSilence) {
-                            fadedOutSilence = true
-                            emitFadeOut = true
+                        val immediateNext = jitterBuffer.remove(expectedSeq)
+                        if (immediateNext != null) {
+                            missingSinceMs = 0L
+                            expectedSeq += 1
+                            packetToPlay = immediateNext
+                            needSoftFadeIn = true
+                        } else {
+                            // Keep a tight 25ms tail window for the next consecutive frame instead of resetting a full missingWaitMs
+                            missingSinceMs = now - (currentReceiveTier.missingWaitMs - 25L).coerceAtLeast(0L)
+                            needSoftFadeIn = true
+                            if (!fadedOutSilence) {
+                                fadedOutSilence = true
+                                emitFadeOut = true
+                            }
                         }
                     }
                 }
@@ -953,13 +1034,20 @@ class ServerlessViewerService : Service() {
     private fun writePcmSafely(pcm: ShortArray, sampleRate: Int, channels: Int) {
         if (!isRunning.get() || pcm.isEmpty()) return
         val track = ensureAudioTrackLocked(sampleRate, channels) ?: return
+        val ch = channels.coerceIn(1, 2)
         val written = runCatching {
             if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                 track.play()
             }
             track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
         }.getOrElse { -1 }
-        if (written < 0) {
+        if (written > 0) {
+            synchronized(audioTrackLock) {
+                if (audioTrack === track) {
+                    totalFramesWritten += (written / ch).toLong()
+                }
+            }
+        } else if (written < 0) {
             releaseAudioTrackLocked()
             SystemClock.sleep(30L)
         }
@@ -1018,6 +1106,7 @@ class ServerlessViewerService : Service() {
             audioTrack = created
             audioTrackSampleRate = sampleRate
             audioTrackChannels = ch
+            totalFramesWritten = 0L
             return created
         }
     }
@@ -1033,6 +1122,7 @@ class ServerlessViewerService : Service() {
         audioTrack = null
         audioTrackSampleRate = 0
         audioTrackChannels = 0
+        totalFramesWritten = 0L
         if (t != null) {
             runCatching { t.pause() }
             runCatching { t.flush() }

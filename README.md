@@ -10,7 +10,7 @@ Listen to YouTube Music together across Android phones with **zero central serve
 
 - **Zero-Server WhatsApp P2P (`SJ-OFFER` / `SJ-ANSWER`):** Connect directly phone-to-phone over 5G or Wi-Fi with no hosted backend, no cloud rooms, and no user accounts required.
 - **Multi-Friend Jams:** Start with one friend and tap **+ Add Friend** anytime (without pausing the music) to invite Friend #2, Friend #3, and more into the same jam.
-- **Strict App-Only Audio Capture (Private Screen & Apps):** Captures `48 kHz` stereo internal audio strictly from SyncJam's own UID (`AudioPlaybackCaptureConfiguration.Builder.addMatchingUid(Process.myUid())`) and encodes it via Android's hardware/platform **`MediaCodec` Opus (`48 kHz` stereo, with automatic ADPCM fallback)** over an ordered `220 ms` partial-reliability WebRTC DataChannel. Screen video is never transmitted, and other apps on the host phone (Instagram Reels, WhatsApp voice notes, notifications, games) stay completely silent to listeners.
+- **Strict App-Only Audio Capture (Private Screen & Apps):** Captures `48 kHz` stereo internal audio strictly from SyncJam's own UID (`AudioPlaybackCaptureConfiguration.Builder.addMatchingUid(Process.myUid())`) and encodes it via Android's hardware/platform **`MediaCodec` Opus (`48 kHz` stereo, with automatic ADPCM fallback)** over an unordered `140 ms` partial-reliability WebRTC DataChannel. Screen video is never transmitted, and other apps on the host phone (Instagram Reels, WhatsApp voice notes, notifications, games) stay completely silent to listeners.
 - **Built-In GeckoView (Firefox) Player + Optional uBlock Origin:** Embeds Mozilla GeckoView (`arm64-v8a`) with the official **uBlock Origin (`1.78.0`)** extension (toggleable on/off if you have YouTube Premium) and background-play visibility spoofing so queued YouTube Music songs keep playing ad-free even when your screen is off.
 - **Native YouTube Music Account & Shared Playlists (`v1.5.2`):** Optionally sign into Google once from Home (or Host Jam): SyncJam saves your session cleanly, auto-closes the sign-in sheet, and fetches your playlists natively via Kotlin `OkHttpClient` (no browser UI exposed). Connected **Friends** also see the Host's synced playlist chips and can pick tracks, **Play All**, or **+ Queue All** right from their phone.
 - **Shared Queue, Low-Bandwidth Opus Audio & Real-Time SeekBar Sync:** Both Host and connected Friends can:
@@ -52,14 +52,17 @@ Install the same `SyncJam` APK (`arm64-v8a`, Android 8.0+ / Hosting requires And
 
 ---
 
-## Recent Changes (`v1.5.8`)
+## Recent Changes (`v1.5.9`)
 
-- **Fixed Friend Join Crash & Buzz-Free DataChannel Opus Audio (`OpusDataChannelCodec.kt`, `HostStreamService.kt`, `ServerlessViewerService.kt`, `WebRtcIceHelper.kt`, `ImaAdpcmCodec.kt`):**
-  - **Eliminated Android 16 (`Nothing A001T`) 1-second join crash:** Removed unstable native WebRTC RTP `WebRtcAudioTrack` callbacks, experimental `OPUS_FIELD_TRIALS`, `setAudioPlayout(...)` assertions, and `setAudioRecordEnabled(false)` overrides, restoring proven DataChannel audio transport + `360 ms` `USAGE_MEDIA` Kotlin `AudioTrack` playback with automatic dead-handle recovery across Bluetooth switches.
-  - **Eliminated continuous buzzing sound & kept bandwidth low:** Replaced continuous per-packet IMA ADPCM resets and sawtooth packet-loss concealment with Android `MediaCodec("audio/opus")` streaming (`~24 / 40 / 64 kbps`, automatic `'S2'` ADPCM fallback if ever unsupported), a `-60 dBFS` Host silence gate (pauses sending `0 kbps` between tracks after 2 digital zero tail frames), `6 ms` soft fade-in, ordered `220 ms` DataChannel retransmit recovery, and linear fade-to-silence on genuine drops.
-  - Cleaned up stale `"Open YT Music Home"` hint text after removing the **YT Home** button (`MainActivity.kt`).
+- **Eliminated Mid-Song Micro-Pauses & Rebuffering Stalls (`HostStreamService.kt`, `ServerlessViewerService.kt`, `OpusDataChannelCodec.kt`, `WebRtcIceHelper.kt`, `ImaAdpcmCodec.kt`):**
+  - **Fixed multi-frame Opus sequence collision bug:** Fixed a bug where dequeuing `> 1` encoded `MediaCodec` frame in one loop iteration reused the same sequence number (`seq = packetSeq`), overwriting packets in the Viewer's reorder buffer and creating phantom missing frames every few seconds.
+  - **Eliminated SCTP head-of-line stalling:** Switched serverless `"audio-pcm"` DataChannel to `ordered = false` (`maxRetransmitTimeMs = 140`) with `opus_config` redundancy over `"control"`, letting neighboring packets arrive immediately while lost packets retransmit out-of-order.
+  - **Decoupled `AudioTrack` lead from jitter cushion (`AudioTrack.getPlaybackHeadPosition`):** Regulated `AudioTrack` fill around `~120 ms` so `~80–130 ms` of ready audio stays continuously inside the Viewer's reorder buffer (`~200–250 ms` total shock absorber), stopped resetting playback after transient `< 1.2s` hiccups, bounded `missingWaitMs` against live `AudioTrack` headroom, and tuned Host `-68 dBFS` (`600 ms`) silence gating + `320 ms` capture buffering so quiet passages never choke.
+  - **Deterministic `MediaCodec` draining:** Increased encoder/decoder `dequeueOutputBuffer` wait windows (`10 ms` / `12 ms`) and drained pending outputs before input retries so frames never stutter across adjacent cycles.
 
-### Earlier in `v1.5.7` – `v1.5.2`
+### Earlier in `v1.5.8` – `v1.5.2`
+
+- **Fixed Friend Join Crash & Buzz-Free DataChannel Opus Audio (`v1.5.8`):** Removed unstable native WebRTC RTP `WebRtcAudioTrack` callbacks, experimental `OPUS_FIELD_TRIALS`, `setAudioPlayout(...)` assertions, and `setAudioRecordEnabled(false)` overrides (fixing the Android 16 `Nothing A001T` 1-second join crash), restored DataChannel Opus + `USAGE_MEDIA` `AudioTrack`, and removed leftover `YT Music Home` hint text.
 
 - **Removed YT Home Button (`v1.5.7`):** Removed the in-app **YT Home** button from the player card (`MainActivity.kt`, `activity_main.xml`).
 

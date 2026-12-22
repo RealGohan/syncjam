@@ -230,8 +230,54 @@ class OpusStreamEncoder(initialTier: AudioQualityTier) {
         val enc = codec ?: return EncodedResult()
         if (failed || sampleCount <= 0) return EncodedResult()
         return runCatching {
-            val byteLen = sampleCount * 2
-            val inIdx = enc.dequeueInputBuffer(4000L)
+            var newlyBuiltConfig: ByteArray? = null
+            val outFrames = mutableListOf<ByteArray>()
+            val info = MediaCodec.BufferInfo()
+
+            fun drainEncoder(firstWaitUs: Long) {
+                var loops = 0
+                while (loops < 16) {
+                    loops += 1
+                    val waitUs = if (outFrames.isEmpty() && loops == 1) firstWaitUs else 0L
+                    val outIdx = enc.dequeueOutputBuffer(info, waitUs)
+                    when {
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val prev = cachedConfigPacket
+                            captureFormatCsd(enc.outputFormat)
+                            if (cachedConfigPacket != null && !cachedConfigPacket.contentEquals(prev)) {
+                                newlyBuiltConfig = cachedConfigPacket
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            val outBuf = enc.getOutputBuffer(outIdx)
+                            if (outBuf != null && info.size > 0) {
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                val data = ByteArray(info.size)
+                                outBuf.get(data)
+                                if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                                    if (csd0 == null) {
+                                        csd0 = data
+                                        val cfg = OpusPacketFormat.buildConfigPacket(currentTier.ordinal, data, csd1, csd2)
+                                        cachedConfigPacket = cfg
+                                        newlyBuiltConfig = cfg
+                                    }
+                                } else {
+                                    outFrames.add(data)
+                                }
+                            }
+                            enc.releaseOutputBuffer(outIdx, false)
+                        }
+                    }
+                }
+            }
+
+            var inIdx = enc.dequeueInputBuffer(8000L)
+            if (inIdx < 0) {
+                drainEncoder(0L)
+                inIdx = enc.dequeueInputBuffer(8000L)
+            }
             if (inIdx >= 0) {
                 val inBuf = enc.getInputBuffer(inIdx)
                 if (inBuf != null) {
@@ -245,45 +291,7 @@ class OpusStreamEncoder(initialTier: AudioQualityTier) {
                 }
             }
 
-            var newlyBuiltConfig: ByteArray? = null
-            val outFrames = mutableListOf<ByteArray>()
-            val info = MediaCodec.BufferInfo()
-            var loops = 0
-            while (loops < 16) {
-                loops += 1
-                val waitUs = if (outFrames.isEmpty() && loops == 1) 3000L else 0L
-                val outIdx = enc.dequeueOutputBuffer(info, waitUs)
-                when {
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val prev = cachedConfigPacket
-                        captureFormatCsd(enc.outputFormat)
-                        if (cachedConfigPacket != null && !cachedConfigPacket.contentEquals(prev)) {
-                            newlyBuiltConfig = cachedConfigPacket
-                        }
-                    }
-                    outIdx >= 0 -> {
-                        val outBuf = enc.getOutputBuffer(outIdx)
-                        if (outBuf != null && info.size > 0) {
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            val data = ByteArray(info.size)
-                            outBuf.get(data)
-                            if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                                if (csd0 == null) {
-                                    csd0 = data
-                                    val cfg = OpusPacketFormat.buildConfigPacket(currentTier.ordinal, data, csd1, csd2)
-                                    cachedConfigPacket = cfg
-                                    newlyBuiltConfig = cfg
-                                }
-                            } else {
-                                outFrames.add(data)
-                            }
-                        }
-                        enc.releaseOutputBuffer(outIdx, false)
-                    }
-                }
-            }
+            drainEncoder(10_000L)
 
             if (outFrames.isNotEmpty() && cachedConfigPacket == null) {
                 val fallbackHead = OpusPacketFormat.defaultOpusHead(48000, 2)
@@ -381,7 +389,42 @@ class OpusStreamDecoder {
         if (codec == null && !ensureDefaultConfigured()) return null
         val dec = codec ?: return null
         return runCatching {
-            val inIdx = dec.dequeueInputBuffer(4000L)
+            val chunks = mutableListOf<ShortArray>()
+            val info = MediaCodec.BufferInfo()
+
+            fun drainDecoder(firstWaitUs: Long) {
+                var loops = 0
+                while (loops < 16) {
+                    loops += 1
+                    val waitUs = if (chunks.isEmpty() && loops == 1) firstWaitUs else 0L
+                    val outIdx = dec.dequeueOutputBuffer(info, waitUs)
+                    when {
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
+                        outIdx >= 0 -> {
+                            val outBuf = dec.getOutputBuffer(outIdx)
+                            if (outBuf != null && info.size >= 2) {
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                                val sb = outBuf.asShortBuffer()
+                                val shorts = ShortArray(sb.remaining())
+                                sb.get(shorts)
+                                if (shorts.isNotEmpty()) {
+                                    chunks.add(shorts)
+                                }
+                            }
+                            dec.releaseOutputBuffer(outIdx, false)
+                        }
+                    }
+                }
+            }
+
+            var inIdx = dec.dequeueInputBuffer(8000L)
+            if (inIdx < 0) {
+                drainDecoder(0L)
+                inIdx = dec.dequeueInputBuffer(8000L)
+            }
             if (inIdx >= 0) {
                 val inBuf = dec.getInputBuffer(inIdx)
                 if (inBuf != null) {
@@ -392,33 +435,7 @@ class OpusStreamDecoder {
                 }
             }
 
-            val chunks = mutableListOf<ShortArray>()
-            val info = MediaCodec.BufferInfo()
-            var loops = 0
-            while (loops < 12) {
-                loops += 1
-                val waitUs = if (chunks.isEmpty() && loops == 1) 4000L else 0L
-                val outIdx = dec.dequeueOutputBuffer(info, waitUs)
-                when {
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
-                    outIdx >= 0 -> {
-                        val outBuf = dec.getOutputBuffer(outIdx)
-                        if (outBuf != null && info.size >= 2) {
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            outBuf.order(ByteOrder.LITTLE_ENDIAN)
-                            val sb = outBuf.asShortBuffer()
-                            val shorts = ShortArray(sb.remaining())
-                            sb.get(shorts)
-                            if (shorts.isNotEmpty()) {
-                                chunks.add(shorts)
-                            }
-                        }
-                        dec.releaseOutputBuffer(outIdx, false)
-                    }
-                }
-            }
+            drainDecoder(12_000L)
 
             when (chunks.size) {
                 0 -> ShortArray(0)

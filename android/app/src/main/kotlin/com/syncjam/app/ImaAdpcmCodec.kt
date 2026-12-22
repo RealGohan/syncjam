@@ -22,8 +22,8 @@ enum class AudioQualityTier(
         sampleRate = 48000,
         channels = 2,
         captureReadsPerPacket = 1,
-        targetPrebufferMs = 160L,
-        missingWaitMs = 120L
+        targetPrebufferMs = 200L,
+        missingWaitMs = 110L
     ),
     MEDIUM(
         id = "medium",
@@ -32,8 +32,8 @@ enum class AudioQualityTier(
         sampleRate = 24000,
         channels = 2,
         captureReadsPerPacket = 2,
-        targetPrebufferMs = 180L,
-        missingWaitMs = 140L
+        targetPrebufferMs = 220L,
+        missingWaitMs = 125L
     ),
     LOW(
         id = "low",
@@ -42,8 +42,8 @@ enum class AudioQualityTier(
         sampleRate = 16000,
         channels = 1,
         captureReadsPerPacket = 2,
-        targetPrebufferMs = 220L,
-        missingWaitMs = 160L
+        targetPrebufferMs = 250L,
+        missingWaitMs = 145L
     );
 
     companion object {

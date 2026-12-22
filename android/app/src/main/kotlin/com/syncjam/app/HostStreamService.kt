@@ -39,6 +39,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import android.util.Base64
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -821,7 +822,7 @@ class HostStreamService : Service() {
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val frameSamples = 960 * channels // 20ms @ 48kHz stereo
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelMask, encoding)
-        val bufferBytes = maxOf(minBuf * 4, frameSamples * 8)
+        val bufferBytes = maxOf(minBuf * 6, frameSamples * 16)
 
         val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -856,7 +857,7 @@ class HostStreamService : Service() {
             var accumReads = 0
             var currentBatchTier = activeAudioTier
             var packetSeq = 0
-            var silentFrameStreak = 8
+            var silentFrameStreak = 30
             var silentZeroTailSent = 0
             var rampSamplesRemaining = 0
             val totalRampSamples = 288 // ~6ms @ 48kHz to prevent decoder startup pops
@@ -867,6 +868,7 @@ class HostStreamService : Service() {
                     enc.latestConfigPacket()?.let { cfg ->
                         latestOpusConfigPacket = cfg
                         opusConfigVersion += 1
+                        mainHandler.post { broadcastOpusConfigControl(cfg) }
                     }
                 }
             } else {
@@ -894,13 +896,13 @@ class HostStreamService : Service() {
                     for (i in 0 until read) {
                         val v = kotlin.math.abs(pcmBuffer[i].toInt())
                         if (v > maxAbs) maxAbs = v
-                        if (maxAbs >= 32) break
+                        if (maxAbs >= 12) break
                     }
 
-                    if (maxAbs < 32) {
+                    if (maxAbs < 12) {
                         silentFrameStreak = (silentFrameStreak + 1).coerceAtMost(100)
                     } else {
-                        if (silentFrameStreak >= 4) {
+                        if (silentFrameStreak >= 6) {
                             rampSamplesRemaining = totalRampSamples * channels
                         }
                         silentFrameStreak = 0
@@ -920,8 +922,8 @@ class HostStreamService : Service() {
 
                     val targetTier = activeAudioTier
 
-                    // Pause sending completely once idle silence persists >= 160ms (after 2 clean digital zero tail frames)
-                    if (silentFrameStreak >= 8) {
+                    // Pause sending completely once true digital silence persists >= 600ms (after 2 clean zero tail frames)
+                    if (silentFrameStreak >= 30) {
                         if (silentZeroTailSent >= 2) {
                             accumSamples = 0
                             accumReads = 0
@@ -939,6 +941,7 @@ class HostStreamService : Service() {
                                 enc.latestConfigPacket()?.let { cfg ->
                                     latestOpusConfigPacket = cfg
                                     opusConfigVersion += 1
+                                    mainHandler.post { broadcastOpusConfigControl(cfg) }
                                 }
                             }
                         }
@@ -948,58 +951,63 @@ class HostStreamService : Service() {
                                 enc.latestConfigPacket()?.let { cfg ->
                                     latestOpusConfigPacket = cfg
                                     opusConfigVersion += 1
+                                    mainHandler.post { broadcastOpusConfigControl(cfg) }
                                 }
                             }
                             val encoded = enc.encodeFrame20ms(pcmBuffer, read)
                             encoded.configPacket?.let { cfg ->
                                 latestOpusConfigPacket = cfg
                                 opusConfigVersion += 1
+                                mainHandler.post { broadcastOpusConfigControl(cfg) }
                             }
                             if (!enc.failed) {
+                                val encodedFrames = encoded.frames
+                                val baseSeq = packetSeq
+                                if (encodedFrames.isNotEmpty()) {
+                                    packetSeq += encodedFrames.size
+                                }
                                 var maxBuffered = 0L
                                 val cfgPacket = latestOpusConfigPacket
                                 val cfgVer = opusConfigVersion
                                 val frameCount = read / channels
+                                val periodicConfigRefresh = baseSeq < 4 || (baseSeq % 100 == 0)
                                 for ((peerId, dc) in audioChannels) {
                                     if (dc.state() != DataChannel.State.OPEN) continue
                                     val buffered = dc.bufferedAmount()
                                     if (buffered > maxBuffered) maxBuffered = buffered
                                     if (buffered >= 262144L) continue
 
-                                    if (cfgPacket != null && peerOpusConfigVersion[peerId] != cfgVer) {
+                                    if (cfgPacket != null && (peerOpusConfigVersion[peerId] != cfgVer || periodicConfigRefresh)) {
                                         val sentCfg = sendAudioPacketOnChannel(dc, cfgPacket)
                                         if (sentCfg) {
                                             peerOpusConfigVersion[peerId] = cfgVer
                                         }
                                     }
-                                    for (opusPayload in encoded.frames) {
-                                        val seq = packetSeq
+                                    for (frameIdx in encodedFrames.indices) {
+                                        val seq = baseSeq + frameIdx
                                         val framed = OpusPacketFormat.buildFramePacket(
                                             channels = channels,
                                             tierOrdinal = targetTier.ordinal,
                                             seq = seq,
                                             frameCount = frameCount,
-                                            opusPayload = opusPayload
+                                            opusPayload = encodedFrames[frameIdx]
                                         )
                                         sendAudioPacketOnChannel(dc, framed)
                                     }
                                 }
-                                if (encoded.frames.isNotEmpty()) {
-                                    packetSeq += encoded.frames.size
-                                }
 
                                 if (requestedQualityMode == AudioQualityMode.AUTO && connectedPeers.isNotEmpty()) {
                                     val now = SystemClock.elapsedRealtime()
-                                    if (maxBuffered >= 20480L) {
+                                    if (maxBuffered >= 24576L) {
                                         lastBackpressureAtMs = now
                                         highBackpressureStreak += 1
-                                        if (highBackpressureStreak >= 12 || maxBuffered >= 81920L) {
+                                        if (highBackpressureStreak >= 20 || maxBuffered >= 98304L) {
                                             highBackpressureStreak = 0
                                             stepDownAutoTier("slow network")
                                         }
                                     } else {
                                         highBackpressureStreak = 0
-                                        if (now - lastAutoUpgradeCheckMs >= 5000L) {
+                                        if (now - lastAutoUpgradeCheckMs >= 8000L) {
                                             lastAutoUpgradeCheckMs = now
                                             maybeStepUpAutoTier(now, maxBuffered)
                                         }
@@ -1104,6 +1112,18 @@ class HostStreamService : Service() {
             override fun onStateChange() {
                 if (controlChannel.state() == DataChannel.State.OPEN) {
                     mainHandler.post {
+                        latestOpusConfigPacket?.let { cfg ->
+                            val b64 = Base64.encodeToString(cfg, Base64.NO_WRAP)
+                            val msg = JSONObject().apply {
+                                put("type", "opus_config")
+                                put("data", b64)
+                            }.toString().toByteArray(Charsets.UTF_8)
+                            val direct = ByteBuffer.allocateDirect(msg.size).apply {
+                                put(msg)
+                                flip()
+                            }
+                            runCatching { controlChannel.send(DataChannel.Buffer(direct, false)) }
+                        }
                         broadcastNowPlaying(HostStreamBus.currentState.nowPlaying)
                         syncQueueToBusAndPeers()
                         broadcastAudioQuality()
@@ -1192,7 +1212,7 @@ class HostStreamService : Service() {
                 if (losses > 0) {
                     val now = SystemClock.elapsedRealtime()
                     lastListenerLossAtMs = now
-                    if (requestedQualityMode == AudioQualityMode.AUTO && losses >= 2) {
+                    if (requestedQualityMode == AudioQualityMode.AUTO && losses >= 5) {
                         stepDownAutoTier("4G packet loss")
                     }
                 }
@@ -1255,21 +1275,29 @@ class HostStreamService : Service() {
             AudioQualityTier.HIGH -> return
         }
         if (now <= autoCooldownUntilMs ||
-            (now - lastDegradeAtMs) < 25000L ||
-            (now - lastBackpressureAtMs) < 20000L ||
-            (now - lastListenerLossAtMs) < 25000L ||
+            (now - lastDegradeAtMs) < 45000L ||
+            (now - lastBackpressureAtMs) < 30000L ||
+            (now - lastListenerLossAtMs) < 40000L ||
             maxBuffered >= 4096L
         ) {
             return
         }
         lastUpgradeAtMs = now
-        autoCooldownUntilMs = now + 15000L
+        autoCooldownUntilMs = now + 20000L
         activeAudioTier = upgraded
         mainHandler.post {
             if (!isStreaming.get() || requestedQualityMode != AudioQualityMode.AUTO) return@post
             HostStreamBus.update { it.copy(activeAudioTier = upgraded.id) }
             broadcastAudioQuality()
         }
+    }
+
+    private fun broadcastOpusConfigControl(cfgPacket: ByteArray) {
+        val b64 = Base64.encodeToString(cfgPacket, Base64.NO_WRAP)
+        broadcastControlJson(JSONObject().apply {
+            put("type", "opus_config")
+            put("data", b64)
+        })
     }
 
     private fun scheduleAutoBitrateMonitor() {
@@ -1577,7 +1605,7 @@ class HostStreamService : Service() {
 
         peerConnections[peerId] = peerConn
 
-        WebRtcIceHelper.createAudioDataChannel(peerConn)?.let { audioChannels[peerId] = it }
+        WebRtcIceHelper.createAudioDataChannel(peerConn, ordered = false)?.let { audioChannels[peerId] = it }
         attachControlChannel(peerId, peerConn, peerLabel = "Friend $slotNum")
 
         peerConn.createOffer(object : SimpleSdpObserver() {
@@ -1699,7 +1727,7 @@ class HostStreamService : Service() {
 
         peerConnections[viewerId] = pc
 
-        WebRtcIceHelper.createAudioDataChannel(pc)?.let { audioChannels[viewerId] = it }
+        WebRtcIceHelper.createAudioDataChannel(pc, ordered = true)?.let { audioChannels[viewerId] = it }
         attachControlChannel(viewerId, pc)
 
         pc.createOffer(object : SdpObserver {

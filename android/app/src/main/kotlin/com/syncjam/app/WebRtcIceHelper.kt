@@ -65,13 +65,14 @@ object WebRtcIceHelper {
     }
 
     /**
-     * Creates an ordered partial-reliability audio DataChannel (220ms max retransmit window)
-     * so Opus/ADPCM packets arrive cleanly in sequence over 4G/5G without out-of-order glitches.
+     * Creates a partial-reliability audio DataChannel (140ms max retransmit window).
+     * Serverless mode uses ordered = false because every packet carries a sequence number
+     * for the viewer's jitter reorder buffer, eliminating SCTP head-of-line stalling.
      */
-    fun createAudioDataChannel(peerConn: PeerConnection): DataChannel? {
+    fun createAudioDataChannel(peerConn: PeerConnection, ordered: Boolean = false): DataChannel? {
         val dcInit = DataChannel.Init().apply {
-            ordered = true
-            maxRetransmitTimeMs = 220
+            this.ordered = ordered
+            maxRetransmitTimeMs = 140
         }
         return peerConn.createDataChannel("audio-pcm", dcInit)
     }

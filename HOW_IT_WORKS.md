@@ -11,27 +11,27 @@ SyncJam replaces all three so multiple friends can listen and control music toge
 
 ---
 
-## 1. High-Level Architecture (`v1.5.8`)
+## 1. High-Level Architecture (`v1.5.9`)
 
 ```text
   [Host Phone]                                           [Friend Phones #1, #2, ...]
   ------------                                           ---------------------------
-  Built-in GeckoView + uBlock Origin                     DataChannel Jitter Buffer + Opus MediaCodec
-  (music.youtube.com, background-play ext)               -> 360 ms USAGE_MEDIA AudioTrack & Shared Controls
+  Built-in GeckoView + uBlock Origin                     Unordered Jitter Buffer + Opus MediaCodec
+  (music.youtube.com, background-play ext)               -> ~120 ms AudioTrack + 80-130 ms Jitter Cushion
          |
          +--- Native OkHttp InnerTube client (authenticated YouTube Music playlists)
          |
-         v  Android AudioPlaybackCapture (-60 dBFS silence gate + 6ms fade-in)
+         v  Android AudioPlaybackCapture (-68 dBFS silence gate @ 600ms + 6ms fade-in)
             (USAGE_MEDIA + addMatchingUid(myUid))
             48 kHz stereo PCM -> other apps excluded -> pauses at 0 kbps when idle
          |
          v  Android MediaCodec ("audio/opus") Encoder (automatic 'S2' ADPCM fallback)
             High: ~64 kbps | Balanced: ~40 kbps | Low 4G: ~24 kbps | Auto: 24-64 kbps
          |
-         +--- WebRTC DataChannel "audio-pcm" (ordered = true, maxRetransmitTimeMs = 220)
+         +--- WebRTC DataChannel "audio-pcm" (ordered = false, maxRetransmitTimeMs = 140)
          |
          +--- WebRTC DataChannel "control" (ordered) <--> Play/Pause/Skip, SeekBar, net_health,
-                                                          set_audio_quality, Queue & Playlists JSON
+                                                          opus_config, set_audio_quality, Queue & Playlists
 ```
 
 ---
@@ -56,12 +56,12 @@ When phones sit behind 5G cellular NATs or home routers, neither initially knows
    Android 10+ exposes `AudioPlaybackCaptureConfiguration`:
    - SyncJam configures `.addMatchingUsage(AudioAttributes.USAGE_MEDIA)` paired with `.addMatchingUid(Process.myUid())` (and `android:allowAudioPlaybackCapture="true"` in `AndroidManifest.xml`), capturing **only** audio emitted by SyncJam itself at **48,000 Hz stereo 16-bit PCM**.
    - Every other app on the Host phone (Instagram Reels, WhatsApp audio messages, calls, games) uses a different UID and is ignored by Android's audio mixer.
-   - `HostStreamService` reads 20 ms stereo frames cleanly on a dedicated `SyncJamAudioCapture` thread (`THREAD_PRIORITY_URGENT_AUDIO`) with a `-60 dBFS` silence gate (sending 2 clean digital zero tail frames then pausing transmission at `0 kbps` while idle) and a `6 ms` soft fade-in ramp when music resumes.
+   - `HostStreamService` reads 20 ms stereo frames cleanly on a dedicated `SyncJamAudioCapture` thread (`THREAD_PRIORITY_URGENT_AUDIO`, `320 ms` `AudioRecord` ring) with a `-68 dBFS` (`600 ms`) silence gate (sending 2 clean digital zero tail frames then pausing transmission at `0 kbps` when idle) and a `6 ms` soft fade-in ramp when music resumes.
    - **Zero screen pixels leave the phone:** On Android 14+, `MainActivity` passes `MediaProjectionConfig.createConfigForDefaultDisplay()` and `HostStreamService` creates a tiny local `16x16` `ImageReader` `VirtualDisplay` that discards every dummy frame immediately (`acquireLatestImage()?.close()`). This prevents OxygenOS / Nothing OS from idling the `MediaProjection` when switching apps or locking the screen while keeping capture alive in background.
-2. **Framed `MediaCodec` Opus + Ordered Partial-Reliability DataChannel (`OpusDataChannelCodec.kt`, `ServerlessViewerService.kt`):**
-   - Host encodes 48 kHz stereo PCM into Opus packets using Android's `MediaCodec("audio/opus")` (`Low 4G` ~24 kbps, `Balanced` ~40 kbps, `High` ~64 kbps, or `Auto` scaling cleanly from DataChannel `bufferedAmount` and listener loss telemetry) and sends framed `'O','C'` codec-config + `'O','P'` audio packets over an ordered WebRTC `"audio-pcm"` DataChannel (`maxRetransmitTimeMs = 220`), with seamless automatic `'S2'` IMA ADPCM fallback (`audio_codec_fallback`) if any device rejects `audio/opus`.
-   - Friend's phone decodes Opus (or `'S2'` ADPCM) sequentially on a single `SyncJamAudioPlayout` thread (`TreeMap` jitter buffer waiting up to `120–160 ms` for retransmissions, soft linear fade-to-zero on genuine drops with zero sawtooth noise) and plays directly through a `360 ms` buffered `USAGE_MEDIA` / `CONTENT_TYPE_MUSIC` Android `AudioTrack` (`WRITE_BLOCKING`) with automatic recovery on Bluetooth HAL route changes.
-   - `"control"` (`ordered = true` DataChannel): bidirectional JSON sync for `now_playing` (including live `positionMs` and `durationMs`), `transport`, `seek_to`, `seek_by`, `open_song`, `queue_play`, `queue_remove`, `queue_state` (including `listenerCount`), `playlists_state`, `playlist_open`, `playlist_tracks`, `playlist_queue_all`, `audio_quality`, `net_health`, `audio_codec_fallback`, and `notice`.
+2. **Framed `MediaCodec` Opus + Unordered Partial-Reliability DataChannel (`OpusDataChannelCodec.kt`, `ServerlessViewerService.kt`):**
+   - Host encodes 48 kHz stereo PCM into Opus packets using Android's `MediaCodec("audio/opus")` (`Low 4G` ~24 kbps, `Balanced` ~40 kbps, `High` ~64 kbps, or `Auto` scaling cleanly from DataChannel `bufferedAmount` and listener loss telemetry) and sends monotonically sequenced `'O','P'` audio packets (`baseSeq + frameIdx`) over an unordered WebRTC `"audio-pcm"` DataChannel (`ordered = false`, `maxRetransmitTimeMs = 140`, eliminating SCTP head-of-line stalling) alongside redundant `'O','C'` / `"opus_config"` delivery and seamless `'S2'` IMA ADPCM fallback (`audio_codec_fallback`).
+   - Friend's phone decodes Opus (or `'S2'` ADPCM) sequentially on a single `SyncJamAudioPlayout` thread (`TreeMap` reorder buffer regulated against `AudioTrack.getPlaybackHeadPosition()` so `~120 ms` sits in the `360 ms` `USAGE_MEDIA` `AudioTrack` HAL while `~80–130 ms` stays cushioned in the jitter queue) with dynamic `missingWaitMs` bounded by `AudioTrack` headroom, soft linear fade-to-zero on rare drops, and automatic recovery on Bluetooth HAL route changes.
+   - `"control"` (`ordered = true` DataChannel): bidirectional JSON sync for `now_playing` (including live `positionMs` and `durationMs`), `opus_config`, `transport`, `seek_to`, `seek_by`, `open_song`, `queue_play`, `queue_remove`, `queue_state` (including `listenerCount`), `playlists_state`, `playlist_open`, `playlist_tracks`, `playlist_queue_all`, `audio_quality`, `net_health`, `audio_codec_fallback`, and `notice`.
 
 ---
 
@@ -97,15 +97,15 @@ When phones sit behind 5G cellular NATs or home routers, neither initially knows
 
 ### Android App (`android/app/src/main/`)
 - `kotlin/com/syncjam/app/MainActivity.kt` — Studio-Dark UI, WhatsApp share/paste flows, multi-friend invite controls, auto-closing Google Sign-In sheet + native YT Account dialog, shared Host/Friend playlist pickers, shared `SeekBar` + `±10s` logic, OEM battery prompt, separate `hostPlayerWebView` / `ytAuthWebView` containers, optional Server WebView.
-- `kotlin/com/syncjam/app/HostStreamService.kt` — Host service: UID-locked `AudioPlaybackCapture`, `-60 dBFS` silence gate, `OpusStreamEncoder` (`'O','C'`/`'O','P'`) with `'S2'` ADPCM fallback, `16x16` local keep-alive `VirtualDisplay`, multi-peer DataChannel rooms, shared queue, synced Host playlists, `AudioFocus`/`MediaSession`.
-- `kotlin/com/syncjam/app/ServerlessViewerService.kt` — Friend listener service: `audio-pcm` DataChannel receiver, `TreeMap` jitter buffer, `OpusStreamDecoder` + ADPCM fallback, `360 ms` `USAGE_MEDIA` Kotlin `AudioTrack` with auto route recovery, `"control"` DataChannel, `AudioFocusRequest`, WakeLock/WifiLock, optimistic seek sync, shared Host playlist browsing & queue control.
-- `kotlin/com/syncjam/app/OpusDataChannelCodec.kt` — Framed Android `MediaCodec("audio/opus")` encoder/decoder (`'O','C'` CSD config & `'O','P'` 20 ms stereo frames) for DataChannel transport.
+- `kotlin/com/syncjam/app/HostStreamService.kt` — Host service: UID-locked `AudioPlaybackCapture` (`320 ms` ring), `-68 dBFS` (`600 ms`) silence gate, `OpusStreamEncoder` (`'O','C'`/`'O','P'`) with monotonic `baseSeq + frameIdx` framing & `'S2'` ADPCM fallback, `16x16` local keep-alive `VirtualDisplay`, multi-peer DataChannel rooms, shared queue, synced Host playlists, `AudioFocus`/`MediaSession`.
+- `kotlin/com/syncjam/app/ServerlessViewerService.kt` — Friend listener service: unordered `"audio-pcm"` DataChannel receiver, `TreeMap` reorder buffer regulated against `AudioTrack.getPlaybackHeadPosition()` (`~120 ms` track fill + `~80–130 ms` jitter cushion), `OpusStreamDecoder` + ADPCM fallback, `360 ms` `USAGE_MEDIA` Kotlin `AudioTrack` with auto route recovery, `"control"` DataChannel (`opus_config`, queue, playlists, seek), `AudioFocusRequest`, WakeLock/WifiLock.
+- `kotlin/com/syncjam/app/OpusDataChannelCodec.kt` — Framed Android `MediaCodec("audio/opus")` encoder/decoder (`'O','C'` CSD config & `'O','P'` 20 ms stereo frames) with deterministic drain-before-retry buffer handling.
 - `kotlin/com/syncjam/app/SyncJamGeckoEngine.kt` — Lazy singleton `GeckoRuntime` + `GeckoSession`, uBlock Origin `.xpi` + `syncjam_player` installer, native messaging bridge, idle parking, cookie sign-out cleanup, `MediaSession.Delegate`.
 - `kotlin/com/syncjam/app/BackgroundAudioGeckoView.kt` — `GeckoView` subclass keeping active session priority alive offscreen.
 - `kotlin/com/syncjam/app/SongResolver.kt` — `NowPlayingInfo` (`livePositionMs`), `SharedQueueItem`, `YtAccountBus`, `YtAuthBundle`, YouTube URL parser, oEmbed + `ytInitialData` search, and native Kotlin `OkHttpClient` InnerTube playlist/track fetcher.
 - `kotlin/com/syncjam/app/ServerlessSignalCodec.kt` — `SJ-OFFER:` / `SJ-ANSWER:` GZIP + Base64 codec.
-- `kotlin/com/syncjam/app/ImaAdpcmCodec.kt` — `AudioQualityTier` (`24–64 kbps` Opus), `AudioQualityMode`, and IMA ADPCM codec used for compatibility fallback & optional Server Mode (`web/adpcm.js`).
-- `kotlin/com/syncjam/app/WebRtcIceHelper.kt` — STUN/TURN configuration parser, clean `USAGE_MEDIA` `PeerConnectionFactory`, ordered `maxRetransmitTimeMs = 220` audio DataChannel helper, and `SimplePeerConnectionObserver` / `SimpleSdpObserver`.
+- `kotlin/com/syncjam/app/ImaAdpcmCodec.kt` — `AudioQualityTier` (`24–64 kbps` Opus, `200–250 ms` prebuffer, `110–145 ms` retransmit wait), `AudioQualityMode`, and IMA ADPCM codec used for compatibility fallback & optional Server Mode (`web/adpcm.js`).
+- `kotlin/com/syncjam/app/WebRtcIceHelper.kt` — STUN/TURN configuration parser, clean `USAGE_MEDIA` `PeerConnectionFactory`, unordered `maxRetransmitTimeMs = 140` serverless audio DataChannel (`ordered = true` for Server Mode), and `SimplePeerConnectionObserver` / `SimpleSdpObserver`.
 - `kotlin/com/syncjam/app/SyncJamApplication.kt` & `CrashReportActivity.kt` — Global exception logger and isolated `:crash` diagnostic dialog.
 - `assets/syncjam_player/{manifest.json,background.js,content.js}` — Built-in WebExtension handling visibility spoofing, prompt dismissal, metadata/duration sync, and seeking.
 - `assets/ublock_origin.xpi` — Official signed uBlock Origin (`1.78.0`) package.
