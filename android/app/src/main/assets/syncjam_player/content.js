@@ -54,6 +54,9 @@
   let lastInteractionAt = 0;
   let lastStateKey = '';
   let lastPosTickAt = 0;
+  let lastTrackTitle = '';
+  let lastAuthSentKey = '';
+  let authRetryTimer = null;
 
   const markInteraction = () => {
     lastInteractionAt = Date.now();
@@ -84,6 +87,106 @@
     lastAdAt = 0;
     lastStateKey = '';
     lastPosTickAt = 0;
+    lastTrackTitle = '';
+  }
+
+  function isWatchPage() {
+    return location.hostname === 'music.youtube.com' && location.pathname.startsWith('/watch');
+  }
+
+  function readCookieMap() {
+    const out = {};
+    const raw = document.cookie || '';
+    for (const part of raw.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k) out[k] = v;
+    }
+    return out;
+  }
+
+  function readInlineYtConfig() {
+    const pageWin = window.wrappedJSObject || window;
+    const ytcfg = pageWin && pageWin.ytcfg;
+    let apiKey = '';
+    let clientVersion = '1.20241201.01.00';
+    let loggedIn = false;
+    let sessionIndex = 0;
+    let delegatedSessionId = '';
+    let visitorData = '';
+    let gl = 'US';
+
+    try {
+      if (ytcfg && typeof ytcfg.get === 'function') {
+        apiKey = ytcfg.get('INNERTUBE_API_KEY') || '';
+        clientVersion = ytcfg.get('INNERTUBE_CLIENT_VERSION') || clientVersion;
+        loggedIn = !!ytcfg.get('LOGGED_IN');
+        sessionIndex = Number(ytcfg.get('SESSION_INDEX')) || 0;
+        delegatedSessionId = ytcfg.get('DELEGATED_SESSION_ID') || '';
+        visitorData = ytcfg.get('VISITOR_DATA') || '';
+        gl = ytcfg.get('GL') || gl;
+      } else if (ytcfg && ytcfg.data_) {
+        apiKey = ytcfg.data_.INNERTUBE_API_KEY || '';
+        clientVersion = ytcfg.data_.INNERTUBE_CLIENT_VERSION || clientVersion;
+        loggedIn = !!ytcfg.data_.LOGGED_IN;
+        sessionIndex = Number(ytcfg.data_.SESSION_INDEX) || 0;
+        delegatedSessionId = ytcfg.data_.DELEGATED_SESSION_ID || '';
+        visitorData = ytcfg.data_.VISITOR_DATA || '';
+        gl = ytcfg.data_.GL || gl;
+      }
+    } catch (_) {}
+
+    return { apiKey, clientVersion, loggedIn, sessionIndex, delegatedSessionId, visitorData, gl };
+  }
+
+  function captureAndSendAuthContext(force) {
+    if (location.hostname !== 'music.youtube.com') return false;
+    if (!force && isWatchPage()) return false;
+
+    const cfg = readInlineYtConfig();
+    const cookies = readCookieMap();
+    const hasAuthCookie = !!(cookies['__Secure-3PAPISID'] || cookies['SAPISID'] || cookies['__Secure-1PAPISID']);
+    const signedIn = !!cfg.loggedIn && hasAuthCookie;
+    if (!signedIn) return false;
+
+    const avatarBtn = document.querySelector('ytmusic-settings-button img');
+    const avatarLabel = avatarBtn ? (avatarBtn.getAttribute('alt') || '').trim() : '';
+    const key = `${cfg.apiKey}|${cfg.sessionIndex}|${cfg.delegatedSessionId}|${avatarLabel}`;
+    if (!force && key === lastAuthSentKey) return true;
+    lastAuthSentKey = key;
+
+    postToHost({
+      type: 'yt_auth_context',
+      apiKey: cfg.apiKey,
+      clientVersion: cfg.clientVersion,
+      loggedIn: true,
+      sessionIndex: cfg.sessionIndex,
+      delegatedSessionId: cfg.delegatedSessionId,
+      visitorData: cfg.visitorData,
+      gl: cfg.gl,
+      userAgent: navigator.userAgent || '',
+      accountLabel: avatarLabel,
+      cookies,
+    });
+    return true;
+  }
+
+  function scheduleAuthCaptureIfOnSignInPage() {
+    if (location.hostname !== 'music.youtube.com' || isWatchPage()) return;
+    if (authRetryTimer) {
+      clearTimeout(authRetryTimer);
+      authRetryTimer = null;
+    }
+    setTimeout(() => {
+      const sent = captureAndSendAuthContext(false);
+      if (!sent && !isWatchPage()) {
+        authRetryTimer = setTimeout(() => {
+          captureAndSendAuthContext(false);
+        }, 1200);
+      }
+    }, 450);
   }
 
   function emitPlaybackSnapshot(v, force) {
@@ -101,6 +204,11 @@
     const durSec = !adNow && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
     const curSec = Number.isFinite(v.currentTime) && v.currentTime >= 0 ? v.currentTime : 0;
     const clampedSec = durSec > 0 ? Math.min(durSec, curSec) : curSec;
+    if (lastTrackTitle && title && title !== lastTrackTitle && clampedSec < 6) {
+      endedSent = false;
+      mainTrackStarted = false;
+    }
+    if (title) lastTrackTitle = title;
     const durationMs = Math.round(durSec * 1000);
     const positionMs = Math.round(clampedSec * 1000);
     const durBucket = Math.round(durationMs / 1000);
@@ -134,6 +242,10 @@
     const cmd = msg.cmd;
     if (cmd === 'reset') {
       resetTrackState();
+      return;
+    }
+    if (cmd === 'capture_auth') {
+      captureAndSendAuthContext(true);
       return;
     }
     const v = document.querySelector('video');
@@ -190,16 +302,29 @@
     const recentAd = lastAdAt && Date.now() - lastAdAt < 2500;
     if (!adNow && !recentAd && mainTrackStarted && !endedSent) {
       endedSent = true;
-      postToHost({ type: 'track_ended' });
+      const nextBtn = document.querySelector('ytmusic-player-bar .next-button');
+      const nextDisabled =
+        !nextBtn ||
+        nextBtn.hasAttribute('disabled') ||
+        nextBtn.getAttribute('aria-disabled') === 'true';
+      const hasPageNext = new URLSearchParams(location.search).has('list') && !nextDisabled;
+      postToHost({ type: 'track_ended', hasPageNext });
     }
   }
 
   postToHost({ type: 'page_attached', url: location.href });
+  scheduleAuthCaptureIfOnSignInPage();
+  if (!isWatchPage()) {
+    window.addEventListener('load', () => scheduleAuthCaptureIfOnSignInPage(), { once: true });
+  }
 
   setInterval(() => {
     if (location.href !== lastUrl) {
       lastUrl = location.href;
       resetTrackState();
+      if (!isWatchPage()) {
+        scheduleAuthCaptureIfOnSignInPage();
+      }
     }
 
     trySkipOrDismissPrompts();
@@ -234,7 +359,7 @@
       mainTrackStarted = true;
     }
 
-    if (!userPaused && !v.ended && v.paused) {
+    if (!userPaused && !v.ended && v.paused && v.currentSrc) {
       v.muted = false;
       v.volume = 1;
       v.play().catch(() => {});

@@ -36,6 +36,7 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -61,6 +62,7 @@ class MainActivity : AppCompatActivity() {
         HOME,
         SERVERLESS_HOST,
         SERVERLESS_VIEWER,
+        YT_ACCOUNT,
         SETUP,
         ERROR,
         WEBVIEW
@@ -69,8 +71,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var homePanel: ScrollView
+    private lateinit var homeYtAccountCard: LinearLayout
+    private lateinit var homeYtAccountSub: TextView
+    private lateinit var homeYtAccountBadge: TextView
     private lateinit var serverlessHostPanel: LinearLayout
     private lateinit var serverlessViewerPanel: LinearLayout
+    private lateinit var ytAccountPanel: LinearLayout
+    private lateinit var ytAccountBackBtn: ImageButton
+    private lateinit var ytAccountStatusText: TextView
+    private lateinit var ytToggleUBlockBtn: Button
+    private lateinit var ytAccountWebWrap: FrameLayout
+    private var ytAuthWebView: BackgroundAudioGeckoView? = null
+    private var awaitingSignInCompletion = false
     private lateinit var setupPanel: LinearLayout
     private lateinit var serverUrlInput: EditText
     private lateinit var errorPanel: LinearLayout
@@ -102,7 +114,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hostAnswerInput: EditText
     private lateinit var hostConnectAnswerBtn: Button
     private lateinit var hostNewInviteBtn: Button
-    private lateinit var hostBrowseYtBtn: Button
     private lateinit var hostNowPlayingTitle: TextView
     private lateinit var hostNowPlayingSub: TextView
     private lateinit var hostSeekBar: SeekBar
@@ -121,6 +132,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var hostSongInput: EditText
     private lateinit var hostQueueCountText: TextView
     private lateinit var hostQueueContainer: LinearLayout
+    private lateinit var hostPlaylistsSyncBtn: Button
+    private lateinit var hostPlaylistsUi: PlaylistUiRefs
 
     // Serverless Viewer UI (Audio-Only)
     private lateinit var viewerHeaderDot: View
@@ -145,6 +158,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var viewerSongInput: EditText
     private lateinit var viewerQueueCountText: TextView
     private lateinit var viewerQueueContainer: LinearLayout
+    private lateinit var viewerPlaylistsUi: PlaylistUiRefs
     private lateinit var viewerOfferInput: EditText
     private lateinit var viewerAnswerPreview: TextView
     private lateinit var viewerSendWhatsappBtn: Button
@@ -156,6 +170,20 @@ class MainActivity : AppCompatActivity() {
     private var pendingSharedText: String? = null
     private var pendingStreamConfig: PendingStreamConfig? = null
     private var activePanel = Panel.HOME
+    private var ytAccountReturnPanel = Panel.HOME
+
+    private class PlaylistUiRefs(
+        val countText: TextView,
+        val hintText: TextView,
+        val scroll: HorizontalScrollView,
+        val row: LinearLayout,
+        val tracksBox: LinearLayout,
+        val selectedTitleText: TextView,
+        val playAllBtn: Button,
+        val queueAllBtn: Button,
+        val closeBtn: ImageButton,
+        val tracksList: LinearLayout
+    )
 
     private var hostHandshakeExpandedManually = false
     private var viewerHandshakeExpandedManually = false
@@ -263,6 +291,8 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(R.layout.activity_main)
 
+        YtAccountBus.initFromPrefs(this)
+
         bindViews()
         runCatching { configureWebView() }
         setupClickHandlers()
@@ -303,7 +333,14 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updatePermissionButtonStates()
-        if (HostStreamBus.currentState.active) {
+        if (activePanel == Panel.YT_ACCOUNT) {
+            attachOrCreateGeckoView(ytAccountWebWrap, ytAuthWebView) { ytAuthWebView = it }?.let { view ->
+                view.keepAliveInBackground = HostStreamBus.currentState.active
+                SyncJamGeckoEngine.attachView(view)
+            }
+        } else if (HostStreamBus.currentState.active &&
+            (HostStreamBus.currentState.activeQueueItem != null || hostInAppBrowseOpen)
+        ) {
             ensureHostPlayerView()?.let { SyncJamGeckoEngine.attachView(it) }
         }
         ensureSeekTickerRunning()
@@ -324,6 +361,12 @@ class MainActivity : AppCompatActivity() {
         stopSeekTicker()
         HostStreamBus.setListener(null)
         ViewerStreamBus.setListener(null)
+        YtAccountBus.setUiListener(null)
+        ytAuthWebView?.let { authView ->
+            authView.keepAliveInBackground = false
+            SyncJamGeckoEngine.detachView(authView)
+        }
+        ytAuthWebView = null
         hostPlayerWebView?.let { playerView ->
             playerView.keepAliveInBackground = HostStreamBus.currentState.active
             SyncJamGeckoEngine.detachView(playerView)
@@ -336,8 +379,16 @@ class MainActivity : AppCompatActivity() {
         rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.syncJamWebView)
         homePanel = findViewById(R.id.homePanel)
+        homeYtAccountCard = findViewById(R.id.homeYtAccountCard)
+        homeYtAccountSub = findViewById(R.id.homeYtAccountSub)
+        homeYtAccountBadge = findViewById(R.id.homeYtAccountBadge)
         serverlessHostPanel = findViewById(R.id.serverlessHostPanel)
         serverlessViewerPanel = findViewById(R.id.serverlessViewerPanel)
+        ytAccountPanel = findViewById(R.id.ytAccountPanel)
+        ytAccountBackBtn = findViewById(R.id.ytAccountBackBtn)
+        ytAccountStatusText = findViewById(R.id.ytAccountStatusText)
+        ytToggleUBlockBtn = findViewById(R.id.ytToggleUBlockBtn)
+        ytAccountWebWrap = findViewById(R.id.ytAccountWebWrap)
         setupPanel = findViewById(R.id.setupPanel)
         serverUrlInput = findViewById(R.id.serverUrlInput)
         errorPanel = findViewById(R.id.errorPanel)
@@ -370,7 +421,6 @@ class MainActivity : AppCompatActivity() {
         hostAnswerInput = findViewById(R.id.hostAnswerInput)
         hostConnectAnswerBtn = findViewById(R.id.hostConnectAnswerBtn)
         hostNewInviteBtn = findViewById(R.id.hostNewInviteBtn)
-        hostBrowseYtBtn = findViewById(R.id.hostBrowseYtBtn)
         hostNowPlayingTitle = findViewById(R.id.hostNowPlayingTitle)
         hostNowPlayingSub = findViewById(R.id.hostNowPlayingSub)
         hostSeekBar = findViewById(R.id.hostSeekBar)
@@ -386,6 +436,19 @@ class MainActivity : AppCompatActivity() {
         hostSongInput = findViewById(R.id.hostSongInput)
         hostQueueCountText = findViewById(R.id.hostQueueCountText)
         hostQueueContainer = findViewById(R.id.hostQueueContainer)
+        hostPlaylistsSyncBtn = findViewById(R.id.hostPlaylistsSyncBtn)
+        hostPlaylistsUi = PlaylistUiRefs(
+            countText = findViewById<TextView>(R.id.hostPlaylistsCountText),
+            hintText = findViewById<TextView>(R.id.hostPlaylistsHintText),
+            scroll = findViewById<HorizontalScrollView>(R.id.hostPlaylistsScroll),
+            row = findViewById<LinearLayout>(R.id.hostPlaylistsRow),
+            tracksBox = findViewById<LinearLayout>(R.id.hostPlaylistTracksBox),
+            selectedTitleText = findViewById<TextView>(R.id.hostPlaylistSelectedTitle),
+            playAllBtn = findViewById<Button>(R.id.hostPlaylistPlayAllBtn),
+            queueAllBtn = findViewById<Button>(R.id.hostPlaylistQueueAllBtn),
+            closeBtn = findViewById<ImageButton>(R.id.hostPlaylistCloseBtn),
+            tracksList = findViewById<LinearLayout>(R.id.hostPlaylistTracksList)
+        )
 
         viewerHeaderDot = findViewById(R.id.viewerHeaderDot)
         viewerHeaderBadgeText = findViewById(R.id.viewerHeaderBadgeText)
@@ -424,6 +487,18 @@ class MainActivity : AppCompatActivity() {
         viewerSongInput = findViewById(R.id.viewerSongInput)
         viewerQueueCountText = findViewById(R.id.viewerQueueCountText)
         viewerQueueContainer = findViewById(R.id.viewerQueueContainer)
+        viewerPlaylistsUi = PlaylistUiRefs(
+            countText = findViewById<TextView>(R.id.viewerPlaylistsCountText),
+            hintText = findViewById<TextView>(R.id.viewerPlaylistsHintText),
+            scroll = findViewById<HorizontalScrollView>(R.id.viewerPlaylistsScroll),
+            row = findViewById<LinearLayout>(R.id.viewerPlaylistsRow),
+            tracksBox = findViewById<LinearLayout>(R.id.viewerPlaylistTracksBox),
+            selectedTitleText = findViewById<TextView>(R.id.viewerPlaylistSelectedTitle),
+            playAllBtn = findViewById<Button>(R.id.viewerPlaylistPlayAllBtn),
+            queueAllBtn = findViewById<Button>(R.id.viewerPlaylistQueueAllBtn),
+            closeBtn = findViewById<ImageButton>(R.id.viewerPlaylistCloseBtn),
+            tracksList = findViewById<LinearLayout>(R.id.viewerPlaylistTracksList)
+        )
         viewerOfferInput = findViewById(R.id.viewerOfferInput)
         viewerAnswerPreview = findViewById(R.id.viewerAnswerPreview)
         viewerSendWhatsappBtn = findViewById(R.id.viewerSendWhatsappBtn)
@@ -485,6 +560,10 @@ class MainActivity : AppCompatActivity() {
 
         ViewerStreamBus.setListener { state ->
             renderViewerState(state)
+        }
+
+        YtAccountBus.setUiListener { state ->
+            renderYtAccountState(state)
         }
     }
 
@@ -549,13 +628,15 @@ class MainActivity : AppCompatActivity() {
             val inAppActive = (state.activeQueueItem != null || hostInAppBrowseOpen) &&
                 SyncJamGeckoEngine.isAvailable()
             hostPlayerWebView?.keepAliveInBackground = inAppActive
-            if (inAppActive) {
+            if (inAppActive && activePanel != Panel.YT_ACCOUNT) {
                 val playerView = ensureHostPlayerView()
                 if (playerView != null) {
                     playerView.keepAliveInBackground = true
                     SyncJamGeckoEngine.attachView(playerView)
-                    hostInAppPlayerCard.visibility = View.VISIBLE
-                    applyHostPlayerSize()
+                    if (hostInAppPlayerCard.visibility != View.VISIBLE) {
+                        hostInAppPlayerCard.visibility = View.VISIBLE
+                        applyHostPlayerSize()
+                    }
                 } else {
                     hostInAppPlayerCard.visibility = View.GONE
                 }
@@ -644,15 +725,335 @@ class MainActivity : AppCompatActivity() {
             onPlay = { idx -> ViewerStreamBus.playQueueIndex(idx) },
             onRemove = { idx -> ViewerStreamBus.removeQueueIndex(idx) }
         )
+        renderPlaylistsSection(
+            ui = viewerPlaylistsUi,
+            signedIn = state.hostAccountSignedIn,
+            loadingPlaylists = false,
+            playlists = state.hostPlaylists,
+            loadingTracksId = state.loadingPlaylistId,
+            selectedId = state.selectedPlaylistId,
+            selectedTitle = state.selectedPlaylistTitle,
+            tracks = state.selectedPlaylistTracks,
+            error = state.playlistError,
+            emptyHint = if (state.hostAccountSignedIn) {
+                "No playlists found on Host's YouTube Music account."
+            } else {
+                "When the Host loads their YouTube Music playlists, you can browse & pick tracks here."
+            },
+            onSelectPlaylist = { pl -> ViewerStreamBus.openHostPlaylist(pl.id) },
+            onPlayAll = { plId, _ -> ViewerStreamBus.queueHostPlaylist(plId, playNow = true) },
+            onQueueAll = { plId, _ -> ViewerStreamBus.queueHostPlaylist(plId, playNow = false) },
+            onCloseTracks = { ViewerStreamBus.closeHostPlaylist() },
+            onPlayTrack = { tr -> ViewerStreamBus.playOrQueuePlaylistTrack(tr, playNow = true) },
+            onQueueTrack = { tr -> ViewerStreamBus.playOrQueuePlaylistTrack(tr, playNow = false) }
+        )
         if (!state.notice.isNullOrBlank() && state.notice != lastViewerNotice) {
             lastViewerNotice = state.notice
             Toast.makeText(this, state.notice, Toast.LENGTH_SHORT).show()
         }
     }
 
+    private fun renderYtAccountState(state: YtAccountBus.State) {
+        val uBlockLabel = if (state.uBlockEnabled) "uBlock: ON" else "uBlock: OFF (Premium)"
+        ytToggleUBlockBtn.text = uBlockLabel
+        ytToggleUBlockBtn.setTextColor(
+            Color.parseColor(if (state.uBlockEnabled) "#DCFCE7" else "#FBBF24")
+        )
+
+        val statusSummary = when {
+            state.loadingPlaylists -> "Syncing your playlists…"
+            !state.error.isNullOrBlank() -> state.error
+            state.signedIn && state.playlists.isNotEmpty() ->
+                "${state.accountLabel.ifBlank { "Signed in" }} • ${state.playlists.size} playlists ready"
+            state.signedIn ->
+                "${state.accountLabel.ifBlank { "Signed in" }} • Ready"
+            else -> "Sign in once — playlists sync & close automatically"
+        }
+        ytAccountStatusText.text = statusSummary
+
+        homeYtAccountSub.text = if (state.loadingPlaylists) {
+            "Syncing your YouTube Music playlists…"
+        } else if (state.signedIn && state.playlists.isNotEmpty()) {
+            "${state.playlists.size} playlists synced • $uBlockLabel • Tap to manage"
+        } else if (state.signedIn) {
+            "Signed in • Tap to manage or refresh playlists"
+        } else {
+            "Optional Premium sign-in & sync your playlists"
+        }
+        homeYtAccountBadge.text = when {
+            state.loadingPlaylists -> "Syncing"
+            state.signedIn && state.playlists.isNotEmpty() -> "${state.playlists.size} Lists"
+            state.signedIn -> "Manage"
+            else -> "Sign In"
+        }
+
+        hostPlaylistsSyncBtn.text = when {
+            state.loadingPlaylists -> "Syncing…"
+            state.signedIn -> "Refresh"
+            else -> "Sign In"
+        }
+        hostPlaylistsSyncBtn.isEnabled = !state.loadingPlaylists
+
+        renderPlaylistsSection(
+            ui = hostPlaylistsUi,
+            signedIn = state.signedIn,
+            loadingPlaylists = state.loadingPlaylists,
+            playlists = state.playlists,
+            loadingTracksId = state.loadingTracksPlaylistId,
+            selectedId = state.selectedPlaylistId,
+            selectedTitle = state.selectedPlaylistTitle,
+            tracks = state.selectedTracks,
+            error = state.error,
+            emptyHint = "Tap Sign In to connect your YouTube Music playlists.",
+            onSelectPlaylist = { pl -> YtAccountBus.fetchPlaylistTracksInBackground(applicationContext, pl.id) },
+            onPlayAll = { _, tracks ->
+                HostStreamBus.queuePlaylistTracks(tracks, playNow = true, playlistTitle = state.selectedPlaylistTitle)
+            },
+            onQueueAll = { _, tracks ->
+                HostStreamBus.queuePlaylistTracks(tracks, playNow = false, playlistTitle = state.selectedPlaylistTitle)
+            },
+            onCloseTracks = {
+                YtAccountBus.update {
+                    it.copy(
+                        loadingTracksPlaylistId = null,
+                        selectedPlaylistId = null,
+                        selectedPlaylistTitle = "",
+                        selectedTracks = emptyList(),
+                        error = null
+                    )
+                }
+            },
+            onPlayTrack = { tr ->
+                HostStreamBus.addOrPlaySong(tr.url, playNow = true, knownTitle = tr.title, knownArtist = tr.artist)
+            },
+            onQueueTrack = { tr ->
+                HostStreamBus.addOrPlaySong(tr.url, playNow = false, knownTitle = tr.title, knownArtist = tr.artist)
+            }
+        )
+
+        if (activePanel == Panel.YT_ACCOUNT && awaitingSignInCompletion &&
+            state.signedIn && !state.loadingPlaylists && state.error.isNullOrBlank()
+        ) {
+            awaitingSignInCompletion = false
+            val toastText = if (state.playlists.isNotEmpty()) {
+                "Signed in • ${state.playlists.size} playlists loaded"
+            } else {
+                "Signed in to YouTube Music"
+            }
+            Toast.makeText(this, toastText, Toast.LENGTH_SHORT).show()
+            closeYtAccountPanel()
+        }
+    }
+
+    private fun renderPlaylistsSection(
+        ui: PlaylistUiRefs,
+        signedIn: Boolean,
+        loadingPlaylists: Boolean,
+        playlists: List<PlaylistSummary>,
+        loadingTracksId: String?,
+        selectedId: String?,
+        selectedTitle: String,
+        tracks: List<PlaylistTrackItem>,
+        error: String?,
+        emptyHint: String,
+        onSelectPlaylist: (PlaylistSummary) -> Unit,
+        onPlayAll: (String, List<PlaylistTrackItem>) -> Unit,
+        onQueueAll: (String, List<PlaylistTrackItem>) -> Unit,
+        onCloseTracks: () -> Unit,
+        onPlayTrack: (PlaylistTrackItem) -> Unit,
+        onQueueTrack: (PlaylistTrackItem) -> Unit
+    ) {
+        ui.countText.text = when {
+            loadingPlaylists -> "Loading…"
+            playlists.isNotEmpty() -> "${playlists.size} lists"
+            signedIn -> "Empty"
+            else -> "Not loaded"
+        }
+
+        if (playlists.isEmpty()) {
+            ui.scroll.visibility = View.GONE
+            ui.row.removeAllViews()
+            ui.hintText.visibility = View.VISIBLE
+            ui.hintText.text = error?.takeIf { it.isNotBlank() } ?: emptyHint
+            ui.tracksBox.visibility = View.GONE
+            return
+        }
+
+        ui.hintText.visibility = View.GONE
+        ui.scroll.visibility = View.VISIBLE
+        ui.row.removeAllViews()
+
+        playlists.forEachIndexed { idx, pl ->
+            val isSelected = pl.id == selectedId
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setBackgroundResource(if (isSelected) R.drawable.bg_card_hero_clickable else R.drawable.bg_card_clickable)
+                val lp = LinearLayout.LayoutParams(dp(148), ViewGroup.LayoutParams.WRAP_CONTENT)
+                if (idx > 0) lp.marginStart = dp(8)
+                layoutParams = lp
+                setOnClickListener { onSelectPlaylist(pl) }
+            }
+            val titleTv = TextView(this).apply {
+                text = pl.title
+                setTextColor(Color.parseColor("#F4F4F6"))
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val subTv = TextView(this).apply {
+                text = pl.subtitle.ifBlank { "Tap to browse tracks" }
+                setTextColor(Color.parseColor("#A1A7B8"))
+                textSize = 11f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            card.addView(titleTv)
+            card.addView(subTv)
+            ui.row.addView(card)
+        }
+
+        if (selectedId.isNullOrBlank()) {
+            ui.tracksBox.visibility = View.GONE
+            return
+        }
+
+        ui.tracksBox.visibility = View.VISIBLE
+        val isLoadingTracks = loadingTracksId == selectedId
+        val resolvedTitle = selectedTitle.ifBlank {
+            playlists.firstOrNull { it.id == selectedId }?.title ?: "Playlist"
+        }
+        ui.selectedTitleText.text = if (tracks.isNotEmpty()) {
+            "$resolvedTitle (${tracks.size})"
+        } else {
+            resolvedTitle
+        }
+        ui.closeBtn.setOnClickListener { onCloseTracks() }
+        ui.playAllBtn.isEnabled = tracks.isNotEmpty()
+        ui.queueAllBtn.isEnabled = tracks.isNotEmpty()
+        ui.playAllBtn.setOnClickListener { onPlayAll(selectedId, tracks) }
+        ui.queueAllBtn.setOnClickListener { onQueueAll(selectedId, tracks) }
+
+        ui.tracksList.removeAllViews()
+        if (isLoadingTracks && tracks.isEmpty()) {
+            val loadingTv = TextView(this).apply {
+                text = "Loading tracks from playlist…"
+                setTextColor(Color.parseColor("#A1A7B8"))
+                textSize = 12f
+                setPadding(dp(4), dp(6), dp(4), dp(4))
+            }
+            ui.tracksList.addView(loadingTv)
+            return
+        }
+
+        if (tracks.isEmpty()) {
+            val emptyTv = TextView(this).apply {
+                text = error?.takeIf { it.isNotBlank() } ?: "No tracks loaded yet."
+                setTextColor(Color.parseColor("#6B7280"))
+                textSize = 12f
+                setPadding(dp(4), dp(6), dp(4), dp(4))
+            }
+            ui.tracksList.addView(emptyTv)
+            return
+        }
+
+        tracks.forEachIndexed { idx, track ->
+            val trackRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(8), dp(8), dp(8))
+                setBackgroundResource(R.drawable.bg_queue_row)
+                val lp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                if (idx > 0) lp.topMargin = dp(6)
+                layoutParams = lp
+            }
+
+            val textWrap = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { onPlayTrack(track) }
+            }
+            val titleTv = TextView(this).apply {
+                text = track.title
+                setTextColor(Color.parseColor("#F4F4F6"))
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val artistTv = TextView(this).apply {
+                text = track.artist.ifBlank { "Tap to play now" }
+                setTextColor(Color.parseColor("#A1A7B8"))
+                textSize = 11f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            textWrap.addView(titleTv)
+            textWrap.addView(artistTv)
+
+            val queueBtn = Button(this).apply {
+                text = "+"
+                setTextColor(Color.parseColor("#F4F4F6"))
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(0, 0, 0, 0)
+                minWidth = 0
+                minHeight = 0
+                stateListAnimator = null
+                setBackgroundResource(R.drawable.bg_btn_secondary)
+                val lp = LinearLayout.LayoutParams(dp(34), dp(30))
+                lp.marginStart = dp(8)
+                layoutParams = lp
+                setOnClickListener { onQueueTrack(track) }
+            }
+
+            val playBtn = Button(this).apply {
+                text = "Play"
+                isAllCaps = false
+                setTextColor(Color.parseColor("#FF8FA3"))
+                textSize = 11f
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(10), 0, dp(10), 0)
+                minWidth = 0
+                minHeight = 0
+                stateListAnimator = null
+                setBackgroundResource(R.drawable.bg_pill_coral)
+                val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30))
+                lp.marginStart = dp(6)
+                layoutParams = lp
+                setOnClickListener { onPlayTrack(track) }
+            }
+
+            trackRow.addView(textWrap)
+            trackRow.addView(queueBtn)
+            trackRow.addView(playBtn)
+            ui.tracksList.addView(trackRow)
+        }
+    }
+
     private fun ensureHostPlayerView(): BackgroundAudioGeckoView? {
-        hostPlayerWebView?.let { return it }
+        return attachOrCreateGeckoView(hostPlayerWebWrap, hostPlayerWebView) { hostPlayerWebView = it }
+    }
+
+    private fun attachOrCreateGeckoView(
+        container: FrameLayout,
+        existing: BackgroundAudioGeckoView?,
+        onCreated: (BackgroundAudioGeckoView?) -> Unit
+    ): BackgroundAudioGeckoView? {
         if (geckoPlayerFailed || !SyncJamGeckoEngine.isAvailable()) return null
+        if (existing != null) {
+            if (existing.parent !== container) {
+                existing.keepAliveInBackground = HostStreamBus.currentState.active
+                (existing.parent as? ViewGroup)?.removeView(existing)
+                container.removeAllViews()
+                container.addView(existing)
+            }
+            return existing
+        }
         return runCatching {
             BackgroundAudioGeckoView(this).apply {
                 layoutParams = FrameLayout.LayoutParams(
@@ -660,9 +1061,9 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
             }.also { created ->
-                hostPlayerWebWrap.removeAllViews()
-                hostPlayerWebWrap.addView(created)
-                hostPlayerWebView = created
+                container.removeAllViews()
+                container.addView(created)
+                onCreated(created)
             }
         }.onFailure { err ->
             geckoPlayerFailed = true
@@ -957,6 +1358,7 @@ class MainActivity : AppCompatActivity() {
         homePanel.visibility = if (panel == Panel.HOME) View.VISIBLE else View.GONE
         serverlessHostPanel.visibility = if (panel == Panel.SERVERLESS_HOST) View.VISIBLE else View.GONE
         serverlessViewerPanel.visibility = if (panel == Panel.SERVERLESS_VIEWER) View.VISIBLE else View.GONE
+        ytAccountPanel.visibility = if (panel == Panel.YT_ACCOUNT) View.VISIBLE else View.GONE
         setupPanel.visibility = if (panel == Panel.SETUP) View.VISIBLE else View.GONE
         errorPanel.visibility = if (panel == Panel.ERROR) View.VISIBLE else View.GONE
         webView.visibility = if (panel == Panel.WEBVIEW) View.VISIBLE else View.GONE
@@ -1075,6 +1477,16 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.joinServerlessBtn).setOnClickListener {
             showPanel(Panel.SERVERLESS_VIEWER)
         }
+        homeYtAccountCard.setOnClickListener {
+            handleHomeYtAccountClick()
+        }
+        ytAccountBackBtn.setOnClickListener {
+            closeYtAccountPanel()
+        }
+        ytToggleUBlockBtn.setOnClickListener {
+            val next = !YtAccountBus.currentState.uBlockEnabled
+            SyncJamGeckoEngine.setUBlockEnabled(applicationContext, next)
+        }
         findViewById<Button>(R.id.openServerSetupBtn).setOnClickListener {
             serverUrlInput.setText(prefs.getString(KEY_SERVER_URL, DEFAULT_EMULATOR_URL))
             showPanel(Panel.SETUP)
@@ -1132,8 +1544,12 @@ class MainActivity : AppCompatActivity() {
                 hostAnswerInput.setText("")
             }
         }
-        hostBrowseYtBtn.setOnClickListener {
-            openInAppYouTubeHome()
+        hostPlaylistsSyncBtn.setOnClickListener {
+            if (YtAccountBus.currentState.signedIn) {
+                YtAccountBus.fetchPlaylistsInBackground(applicationContext)
+            } else {
+                openYtAccountPanel(returnTo = Panel.SERVERLESS_HOST)
+            }
         }
         hostTogglePlayerSizeBtn.setOnClickListener {
             hostPlayerCompact = !hostPlayerCompact
@@ -1277,6 +1693,13 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 when {
                     customFullscreenView != null -> exitFullscreenVideo()
+                    activePanel == Panel.YT_ACCOUNT -> {
+                        if (YtAccountBus.currentState.canGoBackInPage) {
+                            SyncJamGeckoEngine.goBack()
+                        } else {
+                            closeYtAccountPanel()
+                        }
+                    }
                     activePanel == Panel.WEBVIEW && webView.canGoBack() -> webView.goBack()
                     activePanel != Panel.HOME -> showPanel(Panel.HOME)
                     else -> {
@@ -1407,6 +1830,70 @@ class MainActivity : AppCompatActivity() {
             )
         }
         return arr.toString()
+    }
+
+    private fun handleHomeYtAccountClick() {
+        val state = YtAccountBus.currentState
+        if (!state.signedIn) {
+            openYtAccountPanel(returnTo = Panel.HOME)
+            return
+        }
+        val uBlockLabel = if (state.uBlockEnabled) "Adblock (uBlock Origin): ON" else "Adblock (uBlock Origin): OFF"
+        val items = arrayOf(
+            "Refresh Playlists",
+            uBlockLabel,
+            "Switch Google Account",
+            "Sign Out"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(state.accountLabel.ifBlank { "YouTube Music Account" })
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> YtAccountBus.fetchPlaylistsInBackground(applicationContext)
+                    1 -> SyncJamGeckoEngine.setUBlockEnabled(applicationContext, !state.uBlockEnabled)
+                    2 -> openYtAccountPanel(returnTo = Panel.HOME, switchAccount = true)
+                    3 -> {
+                        YtAccountBus.signOut(applicationContext)
+                        SyncJamGeckoEngine.clearAuthCookies(applicationContext)
+                        Toast.makeText(this, "Signed out of YouTube Music", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun openYtAccountPanel(returnTo: Panel, switchAccount: Boolean = false) {
+        if (!SyncJamGeckoEngine.isAvailable()) {
+            Toast.makeText(this, "Sign-in is unavailable on this device CPU.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ytAccountReturnPanel = returnTo
+        awaitingSignInCompletion = true
+        showPanel(Panel.YT_ACCOUNT)
+        val view = attachOrCreateGeckoView(ytAccountWebWrap, ytAuthWebView) { ytAuthWebView = it } ?: return
+        view.keepAliveInBackground = HostStreamBus.currentState.active
+        SyncJamGeckoEngine.attachView(view)
+        SyncJamGeckoEngine.openSignInPage(applicationContext, switchAccount = switchAccount)
+    }
+
+    private fun closeYtAccountPanel() {
+        awaitingSignInCompletion = false
+        ytAuthWebView?.let { authView ->
+            authView.keepAliveInBackground = false
+            SyncJamGeckoEngine.detachView(authView)
+        }
+        ytAccountWebWrap.removeAllViews()
+        ytAuthWebView = null
+
+        val target = ytAccountReturnPanel
+        showPanel(target)
+        val hostState = HostStreamBus.currentState
+        if (target == Panel.SERVERLESS_HOST && hostState.active) {
+            renderHostState(hostState)
+        } else if (!hostState.active) {
+            SyncJamGeckoEngine.pauseAndParkIfIdle()
+        }
     }
 
     private fun openInAppYouTubeHome() {

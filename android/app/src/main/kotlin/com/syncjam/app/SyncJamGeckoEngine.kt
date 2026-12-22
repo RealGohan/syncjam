@@ -15,6 +15,7 @@ import org.mozilla.geckoview.GeckoSession.NavigationDelegate.LoadRequest
 import org.mozilla.geckoview.GeckoSession.PermissionDelegate.ContentPermission
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.MediaSession
+import org.mozilla.geckoview.StorageController
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController
 import java.lang.ref.WeakReference
@@ -38,7 +39,10 @@ object SyncJamGeckoEngine {
     private var attachedView: WeakReference<BackgroundAudioGeckoView>? = null
     private var activePort: WebExtension.Port? = null
     private var activeGeckoMediaSession: MediaSession? = null
+    private var uBlockExtension: WebExtension? = null
     private var extensionsInitialized = false
+    private var uBlockEnabledPref: Boolean = true
+    private var appContextRef: Context? = null
 
     @Volatile
     var uBlockReady: Boolean = false
@@ -53,6 +57,7 @@ object SyncJamGeckoEngine {
         private set
 
     private var pendingUrlToLoad: String? = null
+    private var lastAttachedUrl: String = ""
     private var lastReportedTitle: String = ""
     private var lastReportedArtist: String = ""
     private var lastReportedPlaying: Boolean = false
@@ -64,16 +69,94 @@ object SyncJamGeckoEngine {
     fun init(context: Context) {
         if (engineUnavailable) return
         val appContext = context.applicationContext
+        appContextRef = appContext
+        YtAccountBus.initFromPrefs(appContext)
+        uBlockEnabledPref = YtAccountBus.currentState.uBlockEnabled
         mainHandler.post {
             ensureInitializedOnMain(appContext)
         }
     }
 
+    fun openSignInPage(context: Context, switchAccount: Boolean = false) {
+        val url = if (switchAccount) {
+            "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fmusic.youtube.com%2F"
+        } else {
+            "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fmusic.youtube.com%2F"
+        }
+        loadTrack(context, url)
+    }
+
+    fun pauseAndParkIfIdle() {
+        if (HostStreamBus.currentState.active) return
+        mainHandler.post {
+            if (HostStreamBus.currentState.active) return@post
+            pendingUrlToLoad = null
+            sendPortCommand("pause")
+            activeGeckoMediaSession?.pause()
+            activeGeckoMediaSession = null
+            attachedView?.get()?.let { view ->
+                view.keepAliveInBackground = false
+                if (view.session != null) {
+                    runCatching { view.releaseSession() }
+                }
+            }
+            attachedView = null
+            session?.loadUri("about:blank")
+            session?.setActive(false)
+            session?.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
+        }
+    }
+
+    fun clearAuthCookies(context: Context) {
+        appContextRef = context.applicationContext
+        mainHandler.post {
+            val storage = runtime?.storageController ?: return@post
+            val flags = StorageController.ClearFlags.COOKIES or
+                StorageController.ClearFlags.DOM_STORAGES or
+                StorageController.ClearFlags.AUTH_SESSIONS
+            storage.clearDataFromBaseDomain("youtube.com", flags)
+            storage.clearDataFromBaseDomain("google.com", flags)
+            storage.clearDataFromBaseDomain("googleusercontent.com", flags)
+            YtAccountBus.update { it.copy(currentPageUrl = "", canGoBackInPage = false) }
+        }
+    }
+
+    fun goBack() {
+        mainHandler.post {
+            session?.goBack()
+        }
+    }
+
+    fun setUBlockEnabled(context: Context, enabled: Boolean) {
+        val appContext = context.applicationContext
+        appContextRef = appContext
+        uBlockEnabledPref = enabled
+        YtAccountBus.persistUBlockSetting(appContext, enabled)
+        YtAccountBus.update { it.copy(uBlockEnabled = enabled) }
+        mainHandler.post {
+            val rt = runtime ?: return@post
+            val ext = uBlockExtension ?: return@post
+            val controller = rt.webExtensionController
+            if (enabled) {
+                controller.enable(ext, WebExtensionController.EnableSource.APP)
+            } else {
+                controller.disable(ext, WebExtensionController.EnableSource.APP)
+            }
+        }
+    }
+
     fun attachView(view: BackgroundAudioGeckoView) {
         if (engineUnavailable) return
+        val currentSession = session
+        if (currentSession != null && attachedView?.get() === view && view.session === currentSession) {
+            return
+        }
         mainHandler.post {
             ensureInitializedOnMain(view.context.applicationContext)
             val s = session ?: return@post
+            if (attachedView?.get() === view && view.session === s) {
+                return@post
+            }
             runCatching {
                 val previousView = attachedView?.get()
                 if (previousView != null && previousView !== view && previousView.session === s) {
@@ -124,6 +207,7 @@ object SyncJamGeckoEngine {
             lastReportedPlaying = false
             lastReportedPositionMs = 0L
             lastReportedDurationMs = 0L
+            lastAttachedUrl = ""
             activeGeckoMediaSession = null
             sendPortCommand("reset")
             s.setActive(true)
@@ -202,7 +286,10 @@ object SyncJamGeckoEngine {
             lastReportedPlaying = false
             lastReportedPositionMs = 0L
             lastReportedDurationMs = 0L
+            lastAttachedUrl = ""
             session?.loadUri("about:blank")
+            session?.setActive(false)
+            session?.setPriorityHint(GeckoSession.PRIORITY_DEFAULT)
         }
     }
 
@@ -245,6 +332,7 @@ object SyncJamGeckoEngine {
                 val newSession = GeckoSession(sessionSettings)
                 newSession.permissionDelegate = createPermissionDelegate()
                 newSession.navigationDelegate = createNavigationDelegate()
+                newSession.historyDelegate = createHistoryDelegate()
                 newSession.mediaSessionDelegate = createMediaSessionDelegate()
                 newSession.open(rt)
                 newSession.setActive(true)
@@ -354,7 +442,12 @@ object SyncJamGeckoEngine {
     }
 
     private fun activateUBlock(controller: WebExtensionController, ext: WebExtension) {
-        controller.enable(ext, WebExtensionController.EnableSource.APP)
+        uBlockExtension = ext
+        if (uBlockEnabledPref) {
+            controller.enable(ext, WebExtensionController.EnableSource.APP)
+        } else {
+            controller.disable(ext, WebExtensionController.EnableSource.APP)
+        }
         controller.setAllowedInPrivateBrowsing(ext, true)
         uBlockReady = true
         engineError = null
@@ -405,6 +498,19 @@ object SyncJamGeckoEngine {
     private fun handleJsPayload(message: Any) {
         val json = message as? JSONObject ?: return
         when (json.optString("type")) {
+            "page_attached" -> {
+                val pageUrl = json.optString("url")
+                lastAttachedUrl = pageUrl
+                if (!pageUrl.startsWith("https://music.youtube.com/watch")) {
+                    YtAccountBus.update { it.copy(currentPageUrl = pageUrl) }
+                }
+            }
+            "auth_bundle" -> {
+                val bundle = YtAuthBundle.fromJson(json) ?: return
+                appContextRef?.let { ctx ->
+                    YtAccountBus.onAuthCaptured(ctx, bundle)
+                }
+            }
             "playback_update" -> {
                 val title = json.optString("title").trim()
                 val artist = json.optString("artist").trim()
@@ -425,7 +531,8 @@ object SyncJamGeckoEngine {
                 )
             }
             "track_ended" -> {
-                HostStreamBus.notifyInAppTrackEnded()
+                val hasPageNext = json.optBoolean("hasPageNext", false)
+                HostStreamBus.notifyInAppTrackEnded(hasPageNext)
             }
         }
     }
@@ -456,39 +563,57 @@ object SyncJamGeckoEngine {
         }
     }
 
+    private fun isAllowedUri(uriStr: String): Boolean {
+        if (uriStr == "about:blank") return true
+        val parsed = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase().orEmpty()
+        if (scheme != "http" && scheme != "https") return false
+        val host = parsed.host?.lowercase().orEmpty()
+        return host.endsWith("youtube.com") ||
+            host == "youtu.be" ||
+            host.endsWith("googlevideo.com") ||
+            host.endsWith("ytimg.com") ||
+            host.endsWith("gstatic.com") ||
+            host.endsWith("ggpht.com") ||
+            host.endsWith("googleusercontent.com") ||
+            host.endsWith("googleapis.com") ||
+            host.endsWith("accounts.google.com") ||
+            host == "google.com" ||
+            host.endsWith(".google.com")
+    }
+
+    private fun createHistoryDelegate(): GeckoSession.HistoryDelegate {
+        return object : GeckoSession.HistoryDelegate {
+            override fun onHistoryStateChange(
+                session: GeckoSession,
+                historyList: GeckoSession.HistoryDelegate.HistoryList
+            ) {
+                if (!lastAttachedUrl.startsWith("https://music.youtube.com/watch")) {
+                    val idx = historyList.currentIndex
+                    val prevUri = if (idx > 0) historyList[idx - 1].uri else ""
+                    val canGoBack = idx > 0 && prevUri != "about:blank"
+                    YtAccountBus.update {
+                        it.copy(canGoBackInPage = canGoBack)
+                    }
+                }
+            }
+        }
+    }
+
     private fun createNavigationDelegate(): GeckoSession.NavigationDelegate {
         return object : GeckoSession.NavigationDelegate {
             override fun onLoadRequest(
                 session: GeckoSession,
                 request: LoadRequest
             ): GeckoResult<AllowOrDeny> {
-                val uriStr = request.uri
-                if (uriStr == "about:blank") return GeckoResult.allow()
-                val parsed = runCatching { Uri.parse(uriStr) }.getOrNull()
-                    ?: return GeckoResult.deny()
-                val scheme = parsed.scheme?.lowercase().orEmpty()
-                if (scheme != "http" && scheme != "https") {
-                    return GeckoResult.deny()
-                }
-                val host = parsed.host?.lowercase().orEmpty()
-                val allowed = host.endsWith("youtube.com") ||
-                    host == "youtu.be" ||
-                    host.endsWith("googlevideo.com") ||
-                    host.endsWith("ytimg.com") ||
-                    host.endsWith("gstatic.com") ||
-                    host.endsWith("ggpht.com") ||
-                    host.endsWith("googleusercontent.com") ||
-                    host.endsWith("accounts.google.com") ||
-                    host == "google.com" ||
-                    host.endsWith(".google.com")
-                return if (allowed) GeckoResult.allow() else GeckoResult.deny()
+                return if (isAllowedUri(request.uri)) GeckoResult.allow() else GeckoResult.deny()
             }
 
             override fun onNewSession(
                 session: GeckoSession,
                 uri: String
             ): GeckoResult<GeckoSession> {
-                if (uri.startsWith("https://music.youtube.com") || uri.startsWith("https://accounts.google.com")) {
+                if (isAllowedUri(uri)) {
                     session.loadUri(uri)
                 }
                 return GeckoResult.fromValue(null)

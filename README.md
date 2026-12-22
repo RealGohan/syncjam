@@ -11,12 +11,13 @@ Listen to YouTube Music together across Android phones with **zero central serve
 - **Zero-Server WhatsApp P2P (`SJ-OFFER` / `SJ-ANSWER`):** Connect directly phone-to-phone over 5G or Wi-Fi with no hosted backend, no cloud rooms, and no user accounts required.
 - **Multi-Friend Jams:** Start with one friend and tap **+ Add Friend** anytime (without pausing the music) to invite Friend #2, Friend #3, and more into the same jam.
 - **Strict App-Only Audio Capture (Private Screen & Apps):** Captures `48 kHz` stereo internal audio compressed 4:1 via `ImaAdpcmCodec` over WebRTC DataChannels, locked strictly to SyncJam's own UID (`AudioPlaybackCaptureConfiguration.Builder.addMatchingUid(Process.myUid())`). Screen video is never transmitted, and other apps on the host phone (Instagram Reels, WhatsApp voice notes, notifications, games) stay completely silent to listeners.
-- **Built-In GeckoView (Firefox) Player + uBlock Origin:** Embeds Mozilla GeckoView (`arm64-v8a`) with the official **uBlock Origin (`1.78.0`)** extension and background-play visibility spoofing so queued YouTube Music songs keep playing ad-free even when your screen is off.
+- **Built-In GeckoView (Firefox) Player + Optional uBlock Origin:** Embeds Mozilla GeckoView (`arm64-v8a`) with the official **uBlock Origin (`1.78.0`)** extension (toggleable on/off if you have YouTube Premium) and background-play visibility spoofing so queued YouTube Music songs keep playing ad-free even when your screen is off.
+- **Native YouTube Music Account & Shared Playlists (`v1.5.2`):** Optionally sign into Google once from Home (or Host Jam): SyncJam saves your session cleanly, auto-closes the sign-in sheet, and fetches your playlists natively via Kotlin `OkHttpClient` (no browser UI exposed). Connected **Friends** also see the Host's synced playlist chips and can pick tracks, **Play All**, or **+ Queue All** right from their phone.
 - **Shared Queue & Real-Time SeekBar Sync:** Both Host and connected Friends can:
   - Search songs by name or paste YouTube / YouTube Music links (**Play Now** or **+ Add to Queue**) without any YouTube API key.
-  - Browse **YT Music Home** directly inside the app's built-in player.
+  - Pick songs directly from synced **Host Playlists** or open **YT Music Home** inside the host player.
   - Control **Play / Pause**, **Previous / Next**, scrub the live **SeekBar** in real time, or jump **`-10s` / `+10s`** together.
-- **OEM & 5G Ready:** Includes `PARTIAL_WAKE_LOCK`, `WifiLock`, `AudioFocus`, lock-screen `MediaSession` controls, OxygenOS 15 lazy view initialization & crash reporting, optional custom **5G Relay (TURN)** settings for strict symmetric carrier NATs, plus an optional Node.js Watch2Gether mode (`server/` & `web/`).
+- **OEM & 5G Ready:** Includes `PARTIAL_WAKE_LOCK`, `WifiLock`, `AudioFocus`, lock-screen `MediaSession` controls, lazy GeckoRuntime startup, OxygenOS 15 safe initialization & crash reporting, `adjustResize` keyboard handling, Studio-Dark adaptive & round app icon, optional custom **5G Relay (TURN)** settings for strict symmetric carrier NATs, plus an optional Node.js Watch2Gether mode (`server/` & `web/`).
 
 ---
 
@@ -42,10 +43,20 @@ Install the same `SyncJam` APK (`arm64-v8a`, Android 8.0+ / Hosting requires And
 2. Within a couple of seconds, status turns **Live**!
 3. Want more friends in the same room? Tap **+ Add Friend** on the Host screen to generate **Invite #2**, **#3**, etc. and repeat Steps 2–3 without stopping playback.
 
-### 4. Queue, Play, and Seek Together
-- Type any song name or paste a YouTube / YouTube Music link on **either the Host or Friend phone**, then tap **Play Now** or **+ Add to Queue**.
+### 4. Queue, Playlists, and Real-Time Seeking
+- **(Optional) Sync Host Playlists & Premium:** Tap **YouTube Music Account** on Home (or **Sign In** inside Host Jam) to log into Google once. After signing in, SyncJam syncs your playlists automatically and closes the login sheet. Once signed in, tapping **YouTube Music Account** opens native options (**Refresh Playlists**, **Adblock (uBlock Origin)** toggle, **Switch Google Account**, **Sign Out**).
+- Anyone in the jam (**Host or Friend**) can tap synced playlist chips to load songs, queue/play individual tracks, or tap **Play All** / **+ Queue All**.
+- Or type any song name / paste a YouTube or YouTube Music link on **either phone**, then tap **Play Now** or **+ Add to Queue**.
 - Anyone in the jam can tap **Play/Pause**, **Prev/Next**, **-10s / +10s**, or drag the **SeekBar** to jump anywhere in the track in real time.
-- On the Host phone, tap **YT Music Home** anytime to browse YouTube Music or sign into an account inside the built-in ad-free player.
+
+---
+
+## Recent Changes (`v1.5.2`)
+
+- **Native InnerTube Playlist Sync (`HTTP 403` Fix):** Moved YouTube Music playlist and track API calls from WebExtension `background.js` (where `fetch()` sends `Origin: moz-extension://...`) into native Kotlin `OkHttpClient` (`SongResolver.kt`) with proper `Origin: https://music.youtube.com`, `Referer`, `User-Agent`, cookies, and `SAPISIDHASH` signing plus automatic session refresh.
+- **Fast Startup & Zero Song-Switch Delay:** Removed eager `GeckoRuntime` initialization at cold launch, skipped account checks during `/watch` playback in `content.js`, added a fast-path guard to `SyncJamGeckoEngine.attachView()`, separated temporary auth view from the player view, and parked `GeckoSession` to `about:blank` + inactive when idle.
+- **Auto-Closing Login & Cleaner Controls:** Replaced the multi-button browser toolbar inside the Sign-In sheet with an auto-closing flow and a native account action dialog; removed clutter from the Now Playing header.
+- **New Studio-Dark Icon & Keyboard Polish:** Updated adaptive/round launcher vectors (`ic_launcher_*`, `ic_logo_syncjam`) and enabled `android:windowSoftInputMode="adjustResize"`.
 
 ### Strict 5G NAT Troubleshooting
 - Most Wi-Fi and mobile connections connect directly peer-to-peer.

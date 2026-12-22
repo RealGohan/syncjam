@@ -1,15 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Outer wireless sync ring (safe adaptive inset zone 21..87) -->
     <path
-        android:fillColor="#FF4D6D"
-        android:pathData="M54,22 A32,32 0 1,1 53.9,22 Z" />
+        android:pathData="M54,22.5 A31.5,31.5 0 1,1 53.9,22.5 Z"
+        android:strokeColor="#52FF5C7A"
+        android:strokeWidth="1.5" />
+
+    <!-- Core glowing coral-crimson disc -->
+    <path android:pathData="M54,26.5 A27.5,27.5 0 1,1 53.9,26.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="74"
+                android:endY="78"
+                android:startX="34"
+                android:startY="30"
+                android:type="linear">
+                <item android:color="#FF708B" android:offset="0.0" />
+                <item android:color="#FF3B5C" android:offset="0.5" />
+                <item android:color="#D11641" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle inner specular rim -->
+    <path
+        android:pathData="M54,27.3 A26.7,26.7 0 1,1 53.9,27.3 Z"
+        android:strokeColor="#38FFFFFF"
+        android:strokeWidth="1" />
+
+    <!-- Studio headphone arch -->
+    <path
+        android:pathData="M39.5,55.5 L39.5,51.5 C39.5,43.5 46,37 54,37 C62,37 68.5,43.5 68.5,51.5 L68.5,55.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.6" />
+
+    <!-- Padded left & right earcups -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54,35 C43.5,35 35,43.5 35,54 L35,64 C35,66.5 37,68.5 39.5,68.5 L44,68.5 L44,54 L39.5,54 C39.5,46 46,39.5 54,39.5 C62,39.5 68.5,46 68.5,54 L64,54 L64,68.5 L68.5,68.5 C71,68.5 73,66.5 73,64 L73,54 C73,43.5 64.5,35 54,35 Z" />
+        android:pathData="M36.5,52 C36.5,50.3 37.8,49 39.5,49 L41.5,49 C43.2,49 44.5,50.3 44.5,52 L44.5,61 C44.5,62.7 43.2,64 41.5,64 L39.5,64 C37.8,64 36.5,62.7 36.5,61 Z" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M49.5,49 L49.5,64 L62,56.5 Z" />
+        android:pathData="M63.5,52 C63.5,50.3 64.8,49 66.5,49 L68.5,49 C70.2,49 71.5,50.3 71.5,52 L71.5,61 C71.5,62.7 70.2,64 68.5,64 L66.5,64 C64.8,64 63.5,62.7 63.5,61 Z" />
+
+    <!-- Centered rounded Play emblem + tiny equalizer sync bars -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M50.5,49.5 C50.5,48.6 51.5,48.1 52.3,48.6 L61.2,54.1 C61.9,54.5 61.9,55.5 61.2,55.9 L52.3,61.4 C51.5,61.9 50.5,61.4 50.5,60.5 Z" />
+
+    <path
+        android:pathData="M48,67.5 L48,69.5 M54,65.5 L54,70.5 M60,67.5 L60,69.5"
+        android:strokeColor="#D9FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
 </vector>

@@ -11,13 +11,15 @@ SyncJam replaces all three so multiple friends can listen and control music toge
 
 ---
 
-## 1. High-Level Architecture (`v1.4.2`)
+## 1. High-Level Architecture (`v1.5.2`)
 
 ```text
   [Host Phone]                                           [Friend Phones #1, #2, ...]
   ------------                                           ---------------------------
-  Built-in GeckoView + uBlock Origin                     Receive audio stream & live
-  (music.youtube.com, background-play ext)               track state directly P2P
+  Built-in GeckoView + uBlock Origin                     Receive audio stream, live
+  (music.youtube.com, background-play ext)               track state & Host playlists P2P
+         |
+         +--- Native OkHttp InnerTube client (authenticated YouTube Music playlists)
          |
          v  Android AudioPlaybackCapture
             (USAGE_MEDIA + addMatchingUid(myUid))
@@ -27,7 +29,8 @@ SyncJam replaces all three so multiple friends can listen and control music toge
          |
          +--- WebRTC DataChannel "audio-pcm" (unordered) ---> AudioTrack speaker output
          |
-         +--- WebRTC DataChannel "control"   (ordered)   <--> Play/Pause/Skip, SeekBar, Queue JSON
+         +--- WebRTC DataChannel "control"   (ordered)   <--> Play/Pause/Skip, SeekBar,
+                                                              Queue & Host Playlists JSON
 ```
 
 ---
@@ -57,19 +60,21 @@ When phones sit behind 5G cellular NATs or home routers, neither initially knows
    Compresses raw ~1.5 Mbps stereo PCM 4:1 using 4-bit IMA ADPCM samples with a compact 20-byte packet header.
 3. **Dual WebRTC DataChannels (`HostStreamService.kt` & `ServerlessViewerService.kt`):**
    - `"audio-pcm"` (`ordered = false`, `maxRetransmits = 0`, `bufferedAmount() < 65536L` guard): low-latency audio delivery without head-of-line stalls on mobile data.
-   - `"control"` (`ordered = true`): bidirectional JSON sync for `now_playing` (including live `positionMs` and `durationMs`), `transport`, `seek_to`, `seek_by`, `open_song`, `queue_play`, `queue_remove`, `queue_state` (including `listenerCount`), and `notice`.
+   - `"control"` (`ordered = true`): bidirectional JSON sync for `now_playing` (including live `positionMs` and `durationMs`), `transport`, `seek_to`, `seek_by`, `open_song`, `queue_play`, `queue_remove`, `queue_state` (including `listenerCount`), `playlists_state`, `playlist_open`, `playlist_tracks`, `playlist_queue_all`, and `notice`.
 
 ---
 
-## 4. Built-In GeckoView Player, uBlock Origin & Real-Time Seek
+## 4. Built-In GeckoView Player, uBlock Origin, Playlists & Real-Time Seek
 
-- **Keyless Song Search (`SongResolver.kt`):**
+- **Keyless Song Search & Native Authenticated Playlists (`SongResolver.kt`):**
   - Direct YouTube / YouTube Music / Shorts / `youtu.be` links extract the video ID and fetch track metadata via YouTube's public oEmbed endpoint.
   - Text queries fetch `https://www.youtube.com/results?search_query=...&sp=EgIQAQ%3D%3D` and parse `ytInitialData` `videoRenderer` entries in Kotlin, resolving straight to `https://music.youtube.com/watch?v=<videoId>`.
+  - **Authenticated Playlist Sync (`YtAccountBus` + `OkHttpClient`):** Once the host signs into Google inside `ytAccountPanel`, the WebExtension captures session cookies (`browser.cookies.getAll`), `SAPISID` / `__Secure-1PAPISID` / `__Secure-3PAPISID`, and `ytcfg` tokens once and stores a `YtAuthBundle`. All playlist/track fetches (`FEmusic_liked_playlists` / `VL...`) run directly in native Kotlin `OkHttpClient` with explicit `Origin: https://music.youtube.com`, `Referer`, matching `User-Agent`, and `SAPISIDHASH` headers — avoiding Firefox WebExtension `moz-extension://` `HTTP 403` errors and auto-refreshing session config when needed.
 - **Real Firefox Engine (`SyncJamGeckoEngine.kt` & `BackgroundAudioGeckoView.kt`):**
-  - Embeds `org.mozilla.geckoview:geckoview-arm64-v8a` with official signed `assets/ublock_origin.xpi` (`uBlock0@raymondhill.net`) installed via `WebExtensionController`.
+  - Lazy startup: `GeckoRuntime` is only started when entering Sign-In or Hosting a Jam (never at Home cold launch) and parks to `about:blank` + inactive via `pauseAndParkIfIdle()` when idle.
+  - Embeds `org.mozilla.geckoview:geckoview-arm64-v8a` with official signed `assets/ublock_origin.xpi` (`uBlock0@raymondhill.net`, toggleable on/off for Premium accounts) installed via `WebExtensionController`.
   - Installs the built-in WebExtension `assets/syncjam_player/` (`manifest.json`, `background.js`, `content.js`):
-    - Spoofs `document.hidden = false`, `visibilityState = 'visible'`, `hasFocus() = true`, and stops visibility/blur events at `document_start` so music keeps playing offscreen.
+    - Spoofs `document.hidden = false`, `visibilityState = 'visible'`, `hasFocus() = true`, and stops visibility/blur events at `document_start` so music keeps playing offscreen, while skipping account checks on `/watch` URLs so song switching has zero fetch delay.
     - Bridges `seek_to` / `seek_by` commands directly onto `<video>.currentTime` (with `MediaSession.seekTo` fallback) and emits `positionMs` / `durationMs` on `seeked`, `loadedmetadata`, and periodic drift ticks, paired with `MediaSession.Delegate.onPositionState`.
     - Runs `StripGeckoWebRtcAarTransform` in `android/app/build.gradle.kts` to remove overlapping `org/webrtc/*.class` entries inside GeckoView's AAR while preserving `Dav1dDecoder` and `org/webrtc/videoengine/*`.
 - **Real-Time Client Seek UI (`MainActivity.kt`):**
@@ -89,12 +94,12 @@ When phones sit behind 5G cellular NATs or home routers, neither initially knows
 ## 6. Project File Map
 
 ### Android App (`android/app/src/main/`)
-- `kotlin/com/syncjam/app/MainActivity.kt` — Studio-Dark UI, WhatsApp share/paste flows, multi-friend invite controls, shared `SeekBar` + `±10s` logic, OEM battery prompt, lazy GeckoView container, optional Server WebView.
-- `kotlin/com/syncjam/app/HostStreamService.kt` — Host service: UID-locked `AudioPlaybackCapture`, `16x16` local keep-alive `VirtualDisplay`, IMA ADPCM encoding, multi-peer WebRTC broadcast, shared queue, `AudioFocus`/`MediaSession`.
-- `kotlin/com/syncjam/app/ServerlessViewerService.kt` — Friend listener service: receives `"audio-pcm"` + `"control"`, decodes ADPCM to `AudioTrack`, WakeLock/WifiLock, optimistic seek sync.
-- `kotlin/com/syncjam/app/SyncJamGeckoEngine.kt` — Singleton `GeckoRuntime` + `GeckoSession`, uBlock Origin `.xpi` + `syncjam_player` installer, native messaging bridge, `MediaSession.Delegate`.
+- `kotlin/com/syncjam/app/MainActivity.kt` — Studio-Dark UI, WhatsApp share/paste flows, multi-friend invite controls, auto-closing Google Sign-In sheet + native YT Account dialog, shared Host/Friend playlist pickers, shared `SeekBar` + `±10s` logic, OEM battery prompt, separate `hostPlayerWebView` / `ytAuthWebView` containers, optional Server WebView.
+- `kotlin/com/syncjam/app/HostStreamService.kt` — Host service: UID-locked `AudioPlaybackCapture`, `16x16` local keep-alive `VirtualDisplay`, IMA ADPCM encoding, multi-peer WebRTC broadcast, shared queue, synced Host playlists over WebRTC, `AudioFocus`/`MediaSession`.
+- `kotlin/com/syncjam/app/ServerlessViewerService.kt` — Friend listener service: receives `"audio-pcm"` + `"control"`, decodes ADPCM to `AudioTrack`, WakeLock/WifiLock, optimistic seek sync, shared Host playlist browsing & queue control.
+- `kotlin/com/syncjam/app/SyncJamGeckoEngine.kt` — Lazy singleton `GeckoRuntime` + `GeckoSession`, uBlock Origin `.xpi` + `syncjam_player` installer, native messaging bridge, idle parking, cookie sign-out cleanup, `MediaSession.Delegate`.
 - `kotlin/com/syncjam/app/BackgroundAudioGeckoView.kt` — `GeckoView` subclass keeping active session priority alive offscreen.
-- `kotlin/com/syncjam/app/SongResolver.kt` — `NowPlayingInfo` (`livePositionMs`), `SharedQueueItem`, YouTube URL parser, oEmbed + `ytInitialData` song search resolver.
+- `kotlin/com/syncjam/app/SongResolver.kt` — `NowPlayingInfo` (`livePositionMs`), `SharedQueueItem`, `YtAccountBus`, `YtAuthBundle`, YouTube URL parser, oEmbed + `ytInitialData` search, and native Kotlin `OkHttpClient` InnerTube playlist/track fetcher.
 - `kotlin/com/syncjam/app/ServerlessSignalCodec.kt` — `SJ-OFFER:` / `SJ-ANSWER:` GZIP + Base64 codec.
 - `kotlin/com/syncjam/app/ImaAdpcmCodec.kt` — 4:1 IMA ADPCM encoder/decoder compatible with `web/adpcm.js`.
 - `kotlin/com/syncjam/app/WebRtcIceHelper.kt` — STUN/TURN configuration parser and `SimplePeerConnectionObserver` / `SimpleSdpObserver`.

@@ -1,11 +1,12 @@
 {
   "manifest_version": 2,
   "name": "SyncJam Player Bridge",
-  "version": "1.0.0",
-  "description": "Keeps YouTube Music playing in background and relays queue state to SyncJam.",
+  "version": "1.1.0",
+  "description": "Keeps YouTube Music playing in background and relays queue and playlist state to SyncJam.",
   "permissions": [
     "geckoViewAddons",
     "nativeMessaging",
+    "cookies",
     "*://*.youtube.com/*",
     "*://youtu.be/*"
   ],

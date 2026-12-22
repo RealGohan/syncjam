@@ -131,8 +131,32 @@ object HostStreamBus {
         activeService?.handleSeekBy(deltaMs, fromRemote = false)
     }
 
-    fun addOrPlaySong(queryOrUrl: String, playNow: Boolean) {
-        activeService?.handleOpenOrQueueSong(queryOrUrl, playNow, addedBy = "Host")
+    fun addOrPlaySong(
+        queryOrUrl: String,
+        playNow: Boolean,
+        knownTitle: String? = null,
+        knownArtist: String? = null
+    ) {
+        activeService?.handleOpenOrQueueSong(
+            queryOrUrl = queryOrUrl,
+            playNow = playNow,
+            addedBy = "Host",
+            knownTitle = knownTitle,
+            knownArtist = knownArtist
+        )
+    }
+
+    fun queuePlaylistTracks(
+        tracks: List<PlaylistTrackItem>,
+        playNow: Boolean,
+        playlistTitle: String
+    ) {
+        activeService?.handleQueuePlaylistTracks(
+            tracks = tracks,
+            playNow = playNow,
+            addedBy = "Host",
+            playlistTitle = playlistTitle
+        )
     }
 
     fun playQueueIndex(index: Int) {
@@ -153,8 +177,8 @@ object HostStreamBus {
         activeService?.onInAppPlayerState(title, artist, isPlaying, positionMs, durationMs)
     }
 
-    fun notifyInAppTrackEnded() {
-        activeService?.onInAppTrackEnded()
+    fun notifyInAppTrackEnded(hasPageNext: Boolean = false) {
+        activeService?.onInAppTrackEnded(hasPageNext)
     }
 }
 
@@ -186,6 +210,8 @@ class HostStreamService : Service() {
     private var playRequestSeq: Long = 0L
     private var inAppCommandSeq: Long = 0L
     private var lastInAppSeekAtMs: Long = 0L
+    private var lastPlaylistsPayloadKey: String = ""
+    private var lastPlaylistTracksPayloadKey: String = ""
 
     // Accessed strictly on mainHandler for predictable queue ordering
     private val upNextQueue = mutableListOf<SharedQueueItem>()
@@ -308,12 +334,12 @@ class HostStreamService : Service() {
         }
     }
 
-    fun onInAppTrackEnded() {
+    fun onInAppTrackEnded(hasPageNext: Boolean = false) {
         mainHandler.post {
             if (!isStreaming.get()) return@post
             if (upNextQueue.isNotEmpty()) {
                 handleTransportCommand("next", fromRemote = false)
-            } else {
+            } else if (!hasPageNext) {
                 val nowMs = SystemClock.elapsedRealtime()
                 val stopped = inAppNowPlaying.copy(
                     isPlaying = false,
@@ -418,9 +444,38 @@ class HostStreamService : Service() {
         }
     }
 
-    fun handleOpenOrQueueSong(queryOrUrl: String, playNow: Boolean, addedBy: String) {
+    fun handleOpenOrQueueSong(
+        queryOrUrl: String,
+        playNow: Boolean,
+        addedBy: String,
+        knownTitle: String? = null,
+        knownArtist: String? = null
+    ) {
         val trimmed = queryOrUrl.trim()
         if (trimmed.isEmpty()) return
+
+        if (!knownTitle.isNullOrBlank() && SongResolver.extractYouTubeVideoId(trimmed) != null) {
+            val directId = SongResolver.extractYouTubeVideoId(trimmed)!!
+            val item = SharedQueueItem(
+                id = UUID.randomUUID().toString(),
+                label = knownTitle.trim(),
+                url = "https://music.youtube.com/watch?v=$directId",
+                addedBy = addedBy,
+                artist = knownArtist.orEmpty().trim()
+            )
+            mainHandler.post {
+                if (!isStreaming.get()) return@post
+                if (playNow) {
+                    activeQueueItem?.let { pushPlayedHistory(it) }
+                    startQueuedTrackInApp(item, "$addedBy playing:")
+                } else {
+                    upNextQueue.add(item)
+                    syncQueueToBusAndPeers()
+                    emitNotice("$addedBy added \"${item.label}\" to queue", sendToRemote = true)
+                }
+            }
+            return
+        }
 
         val epochAtRequest = queueSessionEpoch
         emitNotice(
@@ -462,6 +517,41 @@ class HostStreamService : Service() {
         if (index !in upNextQueue.indices) return
         upNextQueue.removeAt(index)
         syncQueueToBusAndPeers()
+    }
+
+    fun handleQueuePlaylistTracks(
+        tracks: List<PlaylistTrackItem>,
+        playNow: Boolean,
+        addedBy: String,
+        playlistTitle: String
+    ) {
+        val subset = tracks.take(50)
+        if (subset.isEmpty()) return
+        mainHandler.post {
+            if (!isStreaming.get()) return@post
+            val items = subset.map { track ->
+                SharedQueueItem(
+                    id = UUID.randomUUID().toString(),
+                    label = track.title,
+                    url = track.url,
+                    addedBy = addedBy,
+                    artist = track.artist
+                )
+            }
+            val label = playlistTitle.ifBlank { "playlist" }
+            if (playNow) {
+                val first = items.first()
+                if (items.size > 1) {
+                    upNextQueue.addAll(0, items.drop(1))
+                }
+                activeQueueItem?.let { pushPlayedHistory(it) }
+                startQueuedTrackInApp(first, "$addedBy playing $label:")
+            } else {
+                upNextQueue.addAll(items)
+                syncQueueToBusAndPeers()
+                emitNotice("$addedBy queued ${items.size} songs from \"$label\"", sendToRemote = true)
+            }
+        }
     }
 
     private fun startQueuedTrackInApp(item: SharedQueueItem, actorPrefix: String) {
@@ -609,6 +699,11 @@ class HostStreamService : Service() {
             startAudioPlaybackCapture(projection)
         }
 
+        YtAccountBus.initFromPrefs(applicationContext)
+        YtAccountBus.setServiceObserver { state ->
+            syncAccountPlaylistsToPeers(state)
+        }
+
         if (mode == MODE_SERVERLESS) {
             createServerlessOffer()
         } else {
@@ -731,6 +826,11 @@ class HostStreamService : Service() {
                     mainHandler.post {
                         broadcastNowPlaying(HostStreamBus.currentState.nowPlaying)
                         syncQueueToBusAndPeers()
+                        val acct = YtAccountBus.currentState
+                        broadcastPlaylistsState(acct)
+                        if (!acct.selectedPlaylistId.isNullOrBlank() && acct.selectedTracks.isNotEmpty()) {
+                            broadcastPlaylistTracks(acct)
+                        }
                     }
                 }
             }
@@ -771,12 +871,72 @@ class HostStreamService : Service() {
                 handleOpenOrQueueSong(
                     queryOrUrl = msg.optString("queryOrUrl"),
                     playNow = msg.optBoolean("playNow", true),
-                    addedBy = addedBy
+                    addedBy = addedBy,
+                    knownTitle = msg.optString("title").trim().takeIf { it.isNotEmpty() },
+                    knownArtist = msg.optString("artist").trim().takeIf { it.isNotEmpty() }
                 )
+            }
+            "playlist_open" -> {
+                val plId = msg.optString("playlistId").trim()
+                if (plId.isNotEmpty()) {
+                    val acct = YtAccountBus.currentState
+                    if (acct.selectedPlaylistId == plId && acct.selectedTracks.isNotEmpty()) {
+                        broadcastPlaylistTracks(acct)
+                    } else {
+                        YtAccountBus.fetchPlaylistTracksInBackground(applicationContext, plId)
+                    }
+                }
+            }
+            "playlist_queue_all" -> {
+                val plId = msg.optString("playlistId").trim()
+                val playNow = msg.optBoolean("playNow", false)
+                val acct = YtAccountBus.currentState
+                if (plId.isNotEmpty() && acct.selectedPlaylistId == plId && acct.selectedTracks.isNotEmpty()) {
+                    handleQueuePlaylistTracks(
+                        tracks = acct.selectedTracks,
+                        playNow = playNow,
+                        addedBy = peerLabel,
+                        playlistTitle = acct.selectedPlaylistTitle
+                    )
+                }
             }
             "queue_play" -> handleQueuePlay(msg.optInt("index", -1))
             "queue_remove" -> handleQueueRemove(msg.optInt("index", -1))
         }
+    }
+
+    private fun syncAccountPlaylistsToPeers(state: YtAccountBus.State) {
+        val plKey = "${state.signedIn}|${state.accountLabel}|${state.playlists.size}|${state.playlists.firstOrNull()?.id.orEmpty()}"
+        if (plKey != lastPlaylistsPayloadKey) {
+            lastPlaylistsPayloadKey = plKey
+            broadcastPlaylistsState(state)
+        }
+        val trKey = "${state.selectedPlaylistId.orEmpty()}|${state.loadingTracksPlaylistId.orEmpty()}|${state.selectedTracks.size}|${state.selectedTracks.firstOrNull()?.videoId.orEmpty()}|${state.error.orEmpty()}"
+        if (trKey != lastPlaylistTracksPayloadKey) {
+            lastPlaylistTracksPayloadKey = trKey
+            broadcastPlaylistTracks(state)
+        }
+    }
+
+    private fun broadcastPlaylistsState(state: YtAccountBus.State) {
+        broadcastControlJson(JSONObject().apply {
+            put("type", "playlists_state")
+            put("signedIn", state.signedIn)
+            put("accountLabel", state.accountLabel)
+            put("playlists", SongResolver.playlistsToJsonArray(state.playlists))
+        })
+    }
+
+    private fun broadcastPlaylistTracks(state: YtAccountBus.State) {
+        val plId = state.selectedPlaylistId ?: return
+        broadcastControlJson(JSONObject().apply {
+            put("type", "playlist_tracks")
+            put("playlistId", plId)
+            put("title", state.selectedPlaylistTitle)
+            put("loading", state.loadingTracksPlaylistId == plId)
+            put("error", state.error.orEmpty())
+            put("tracks", SongResolver.tracksToJsonArray(state.selectedTracks))
+        })
     }
 
     private fun broadcastNowPlaying(info: NowPlayingInfo) {
@@ -1193,6 +1353,9 @@ class HostStreamService : Service() {
         appliedAnswersByPeer.clear()
         queueSessionEpoch += 1
         mainHandler.removeCallbacksAndMessages(null)
+        YtAccountBus.setServiceObserver(null)
+        lastPlaylistsPayloadKey = ""
+        lastPlaylistTracksPayloadKey = ""
         SyncJamGeckoEngine.stopPlayback()
         releaseInAppMediaHold()
         releaseBackgroundLocks()

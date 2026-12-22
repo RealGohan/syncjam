@@ -43,6 +43,14 @@ object ViewerStreamBus {
         val activeQueueItem: SharedQueueItem? = null,
         val queue: List<SharedQueueItem> = emptyList(),
         val currentQueueIndex: Int = -1,
+        val hostAccountSignedIn: Boolean = false,
+        val hostAccountLabel: String = "",
+        val hostPlaylists: List<PlaylistSummary> = emptyList(),
+        val loadingPlaylistId: String? = null,
+        val selectedPlaylistId: String? = null,
+        val selectedPlaylistTitle: String = "",
+        val selectedPlaylistTracks: List<PlaylistTrackItem> = emptyList(),
+        val playlistError: String? = null,
         val notice: String? = null,
         val error: String? = null
     )
@@ -126,6 +134,55 @@ object ViewerStreamBus {
             put("queryOrUrl", trimmed)
             put("playNow", playNow)
             put("addedBy", "Friend")
+        })
+    }
+
+    fun playOrQueuePlaylistTrack(track: PlaylistTrackItem, playNow: Boolean) {
+        activeService?.sendControlCommand(JSONObject().apply {
+            put("type", "open_song")
+            put("queryOrUrl", track.url)
+            put("playNow", playNow)
+            put("addedBy", "Friend")
+            put("title", track.title)
+            put("artist", track.artist)
+        })
+    }
+
+    fun openHostPlaylist(playlistId: String) {
+        val trimmed = playlistId.trim()
+        if (trimmed.isEmpty()) return
+        val title = currentState.hostPlaylists.firstOrNull { it.id == trimmed }?.title.orEmpty()
+        update {
+            it.copy(
+                loadingPlaylistId = trimmed,
+                selectedPlaylistId = trimmed,
+                selectedPlaylistTitle = title.ifBlank { it.selectedPlaylistTitle },
+                playlistError = null
+            )
+        }
+        activeService?.sendControlCommand(JSONObject().apply {
+            put("type", "playlist_open")
+            put("playlistId", trimmed)
+        })
+    }
+
+    fun closeHostPlaylist() {
+        update {
+            it.copy(
+                loadingPlaylistId = null,
+                selectedPlaylistId = null,
+                selectedPlaylistTitle = "",
+                selectedPlaylistTracks = emptyList(),
+                playlistError = null
+            )
+        }
+    }
+
+    fun queueHostPlaylist(playlistId: String, playNow: Boolean) {
+        activeService?.sendControlCommand(JSONObject().apply {
+            put("type", "playlist_queue_all")
+            put("playlistId", playlistId)
+            put("playNow", playNow)
         })
     }
 
@@ -436,6 +493,38 @@ class ServerlessViewerService : Service() {
                         currentQueueIndex = idx,
                         listenerCount = listenerCount
                     )
+                }
+            }
+            "playlists_state" -> {
+                val signedIn = msg.optBoolean("signedIn", false)
+                val label = msg.optString("accountLabel").trim()
+                val playlists = SongResolver.parsePlaylistsJson(msg.optJSONArray("playlists"))
+                ViewerStreamBus.update {
+                    it.copy(
+                        hostAccountSignedIn = signedIn,
+                        hostAccountLabel = label,
+                        hostPlaylists = playlists
+                    )
+                }
+            }
+            "playlist_tracks" -> {
+                val plId = msg.optString("playlistId").trim()
+                val title = msg.optString("title").trim()
+                val loading = msg.optBoolean("loading", false)
+                val err = msg.optString("error").trim().takeIf { it.isNotEmpty() }
+                val tracks = SongResolver.parseTracksJson(msg.optJSONArray("tracks"))
+                ViewerStreamBus.update { state ->
+                    if (!state.selectedPlaylistId.isNullOrBlank() && state.selectedPlaylistId != plId) {
+                        state
+                    } else {
+                        state.copy(
+                            loadingPlaylistId = if (loading) plId else null,
+                            selectedPlaylistId = plId.ifBlank { state.selectedPlaylistId },
+                            selectedPlaylistTitle = title.ifBlank { state.selectedPlaylistTitle },
+                            selectedPlaylistTracks = if (tracks.isNotEmpty() || !loading) tracks else state.selectedPlaylistTracks,
+                            playlistError = err
+                        )
+                    }
                 }
             }
             "notice" -> {
